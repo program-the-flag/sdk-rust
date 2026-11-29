@@ -1,0 +1,16 @@
+{
+  "protocolVersion": 2,
+  "type": "unit_inputs",
+  "sequence": 2,
+  "tick": 10,
+  "payload": {
+    "inputs": [
+      {
+        "unitId": "red-runner-1",
+        "forward": 1.0,
+        "lateral": 0.0,
+        "turn": -0.25
+      }
+    ]
+  }
+}

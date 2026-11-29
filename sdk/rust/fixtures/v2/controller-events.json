@@ -1,0 +1,6 @@
+[
+  {"protocolVersion":2,"type":"ack","sequence":2,"tick":10,"payload":{"acknowledgedSequence":2,"appliedTick":11}},
+  {"protocolVersion":2,"type":"pong","sequence":3,"tick":11,"payload":{"nonce":"bot-ping"}},
+  {"protocolVersion":2,"type":"score_break","sequence":4,"tick":12,"payload":{"countdown":{"teamIds":["blue","red"],"secondsRemaining":5,"resetsField":true}}},
+  {"protocolVersion":2,"type":"score_break","sequence":5,"tick":13,"payload":{"countdown":null}}
+]

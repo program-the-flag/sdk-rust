@@ -1,0 +1,7 @@
+{
+  "protocolVersion": 2,
+  "type": "set_team_ready",
+  "sequence": 3,
+  "tick": 10,
+  "payload": {"ready": true}
+}

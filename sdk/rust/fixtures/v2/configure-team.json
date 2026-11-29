@@ -1,0 +1,20 @@
+{
+  "protocolVersion": 2,
+  "type": "configure_team",
+  "sequence": 2,
+  "tick": 10,
+  "payload": {
+    "name": "The Runners",
+    "units": [
+      {
+        "unitId": "red-runner-1",
+        "name": "Scout",
+        "startingPosition": {"x": 16.5, "y": 24.5}
+      },
+      {
+        "unitId": "red-runner-2",
+        "name": "Guard"
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "program-the-flag-protocol"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Protocol-v2 wire types for Program the Flag"
+repository = "https://github.com/program-the-flag/sdk-rust"
+include = ["src/**", "Cargo.toml", "LICENSE"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
