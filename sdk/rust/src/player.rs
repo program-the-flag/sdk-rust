@@ -4,22 +4,32 @@ use reqwest::{Method, Url, header};
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
 
+/// Failure to perform an account, arena or tournament operation.
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
+    /// The game service rejected the request with an HTTP status and game error code.
     #[error("HTTP {status} ({code}): {message}")]
     Api {
+        /// HTTP status returned by the game service.
         status: u16,
+        /// Machine-readable server error code.
         code: String,
+        /// Human-readable description for display or diagnostics.
         message: String,
     },
+    /// The HTTP request or response failed at the transport layer.
     #[error(transparent)]
     Http(#[from] reqwest::Error),
+    /// The server URL, supplied identifier or response data was invalid.
     #[error("{0}")]
     Invalid(String),
+    /// An underlying controller connection failed.
     #[error(transparent)]
     Socket(#[from] crate::Error),
 }
 type Result<T> = std::result::Result<T, PlayerError>;
+/// Account client for discovery, hosting, team reservations and tournament entry. One instance
+/// retains one session in memory.
 pub struct PlayerClient {
     origin: Url,
     http: reqwest::Client,
@@ -27,6 +37,8 @@ pub struct PlayerClient {
 }
 
 impl PlayerClient {
+    /// Create an account client for an HTTPS game origin or HTTP loopback development server. Returns
+    /// an error for an invalid or insecure origin.
     pub fn new(server: &str) -> Result<Self> {
         let origin =
             Url::parse(server).map_err(|_| PlayerError::Invalid("Invalid server URL".into()))?;
@@ -130,12 +142,16 @@ impl PlayerClient {
             serde_json::from_slice(&bytes).map_err(|e| PlayerError::Invalid(e.to_string()))
         }
     }
+    /// Create a host socket from an owned arena's hostWebsocketPath and the current account session.
+    /// Connect it before sending host commands.
     pub fn host(&self, arena: &Value) -> Result<Client> {
         Ok(Client::host(
             self.ws(field(arena, "hostWebsocketPath")?)?,
             self.headers(),
         ))
     }
+    /// Create a team socket from a reservation or tournament grant containing
+    /// controllerWebsocketPath, teamId and credential.
     pub fn controller(&self, grant: &Value) -> Result<Client> {
         Ok(Client::controller(
             self.ws(field(grant, "controllerWebsocketPath")?)?,
@@ -143,6 +159,8 @@ impl PlayerClient {
             field(grant, "credential")?,
         ))
     }
+    /// Create a team socket from a hosted match's controllerWebsocketPath and a credential containing
+    /// teamId and credential.
     pub fn match_controller(&self, arena: &Value, grant: &Value) -> Result<Client> {
         Ok(Client::controller(
             self.ws(field(arena, "controllerWebsocketPath")?)?,
@@ -150,6 +168,8 @@ impl PlayerClient {
             field(grant, "credential")?,
         ))
     }
+    /// Create the player socket from a new practice arena's controllerWebsocketPath and
+    /// controllerCredential, or supply a rotated grant with credential when resuming.
     pub fn practice_controller(&self, arena: &Value, grant: Option<&Value>) -> Result<Client> {
         let credential = match grant {
             Some(grant) => field(grant, "credential")?,
@@ -160,6 +180,8 @@ impl PlayerClient {
             credential,
         ))
     }
+    /// List match lobbies with available reservations. Choose a gameId and a teamId from
+    /// playerJoining.openTeams before joining.
     pub async fn joinable_matches(&self) -> Result<Vec<Value>> {
         let games = self.list_games().await?;
         Ok(games
@@ -176,6 +198,8 @@ impl PlayerClient {
             .cloned()
             .collect())
     }
+    /// Mint a single-use spectator URL for a match you own, reserved, or play in a live fixture.
+    /// Share the entire URL including its fragment. An unused link expires after five minutes.
     pub async fn watch_link(&self, id: &str) -> Result<Url> {
         let link = self
             .request(
@@ -187,9 +211,13 @@ impl PlayerClient {
             .await?;
         self.url(field(&link, "path")?)
     }
+    /// Read account status, including enabled, signedIn and eventOrganizer. Call before prompting for
+    /// credentials.
     pub async fn account(&self) -> Result<Value> {
         self.request(Method::GET, "account".into(), None, &[]).await
     }
+    /// Register with email, password and beta code, and retain the new session in this client.
+    /// Success has an empty response body.
     pub async fn signup(&self, email: &str, password: &str, code: &str) -> Result<Value> {
         self.request(
             Method::POST,
@@ -199,6 +227,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Sign in with email and password and retain the session in memory for subsequent account and
+    /// host requests. Success has an empty response body.
     pub async fn login(&self, email: &str, password: &str) -> Result<Value> {
         self.request(
             Method::POST,
@@ -208,28 +238,42 @@ impl PlayerClient {
         )
         .await
     }
+    /// End the account session and clear its cookie. Success has an empty response body.
     pub async fn logout(&self) -> Result<Value> {
         self.request(Method::POST, "account/logout".into(), None, &[])
             .await
     }
+    /// List visible games with gameId, gameType, visibility, player and spectator counts, and
+    /// available joining or viewing paths.
     pub async fn list_games(&self) -> Result<Value> {
         self.request(Method::GET, "games".into(), None, &[]).await
     }
+    /// List arenas owned by this account with arenaId, kind, socket paths and team credential
+    /// versions. Use these to resume hosting or rotate a key.
     pub async fn owned_arenas(&self) -> Result<Value> {
         self.request(Method::GET, "arenas".into(), None, &[]).await
     }
+    /// Fetch the complete default match configuration, including field, teams, roster and rates. Use
+    /// it as the starting configuration for a new match.
     pub async fn match_defaults(&self) -> Result<Value> {
         self.request(Method::GET, "matches/default-config".into(), None, &[])
             .await
     }
+    /// Host a match. Supply access, optional config from match defaults, and playerJoining to open
+    /// reservations. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath and
+    /// controllerCredentials.
     pub async fn create_match(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "matches".into(), Some(setup.clone()), &[])
             .await
     }
+    /// Close the match identified by matchId and release the owner's hosting slot. Success has an
+    /// empty response body.
     pub async fn end_match(&self, id: &str) -> Result<Value> {
         self.request(Method::DELETE, format!("matches/{}", seg(id)?), None, &[])
             .await
     }
+    /// Reserve an open teamId in a match lobby using a display name and the private match password if
+    /// required. Returns teamId, name, claimId, controllerWebsocketPath and credential.
     pub async fn join_match(
         &self,
         id: &str,
@@ -245,6 +289,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Recover your reservation using the match ID and current claimId. Save the returned replacement
+    /// claimId and credential for subsequent calls.
     pub async fn resume_team(&self, id: &str, claim_id: &str) -> Result<Value> {
         self.request(
             Method::PUT,
@@ -254,6 +300,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Release your lobby reservation using the match ID and current claimId. Success has an empty
+    /// response body.
     pub async fn leave_team(&self, id: &str, claim_id: &str) -> Result<Value> {
         self.request(
             Method::DELETE,
@@ -263,6 +311,9 @@ impl PlayerClient {
         )
         .await
     }
+    /// As match owner, issue or replace a team's controller key. Use "*" to claim an open slot or its
+    /// current credentialVersion to replace a specific key. Returns teamId, credential and its
+    /// version. Replacement disconnects the previous controller.
     pub async fn rotate_credential(
         &self,
         id: &str,
@@ -290,6 +341,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// As match owner, release a team slot using its current credentialVersion. A stale version fails
+    /// the precondition. Success has an empty response body.
     pub async fn release_credential(
         &self,
         id: &str,
@@ -309,6 +362,9 @@ impl PlayerClient {
         )
         .await
     }
+    /// Create a practice lobby. Supply an empty object for the scripted course, mapId for a
+    /// built-in field, or a released stage preset. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and
+    /// controllerCredential.
     pub async fn create_practice(&self, setup: &Value) -> Result<Value> {
         self.request(
             Method::POST,
@@ -318,6 +374,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Close the practice arena identified by arenaId and release the owner's slot. Success has an
+    /// empty response body.
     pub async fn end_practice(&self, id: &str) -> Result<Value> {
         self.request(
             Method::DELETE,
@@ -327,6 +385,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Replace the owned practice arena's controller key. Pass the returned credential and the owned
+    /// arena to the practice controller factory.
     pub async fn rotate_practice_credential(&self, id: &str) -> Result<Value> {
         self.request(
             Method::PUT,
@@ -336,6 +396,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// List tournament summaries (id, title, visibility and registration state). Select the active or
+    /// archived list and paginate with offset and limit.
     pub async fn list_tournaments(
         &self,
         archived: bool,
@@ -353,14 +415,19 @@ impl PlayerClient {
         )
         .await
     }
+    /// Read the active tournament hosted by this account, or JSON null when there is none.
     pub async fn owned_tournament(&self) -> Result<Value> {
         self.request(Method::GET, "tournament".into(), None, &[])
             .await
     }
+    /// As organizer, create an event with a title, four entries in `event.stages`, optional
+    /// `event.manualAdvancement` and access settings. Returns the tournament, including id, config and rounds.
     pub async fn create_tournament(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "tournament".into(), Some(setup.clone()), &[])
             .await
     }
+    /// Read bracket detail including tournament, myTeam, standings, activeWave, releasedStages and
+    /// liveFixtures. Supply an unlock grant when private access requires it.
     pub async fn tournament(&self, id: &str, grant: Option<&str>) -> Result<Value> {
         let headers: Vec<_> = grant
             .map(|v| ("x-ptf-tournament-grant", v))
@@ -374,6 +441,7 @@ impl PlayerClient {
         )
         .await
     }
+    /// As organizer, end and archive the tournament by ID. Success has an empty response body.
     pub async fn delete_tournament(&self, id: &str) -> Result<Value> {
         self.request(
             Method::DELETE,
@@ -383,6 +451,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Exchange a private tournament password for a spectator/entry grant and its expiresInSeconds
+    /// lifetime.
     pub async fn unlock_tournament(&self, id: &str, password: &str) -> Result<Value> {
         self.request(
             Method::POST,
@@ -392,9 +462,13 @@ impl PlayerClient {
         )
         .await
     }
+    /// Register the signed-in account's team under the supplied display name while registration is
+    /// open. Returns updated bracket detail.
     pub async fn enter_event(&self, id: &str, name: &str) -> Result<Value> {
         self.enter_event_with_grant(id, name, None).await
     }
+    /// As organizer, release the pending zero-based stage in a manually advanced event. Returns
+    /// updated bracket detail.
     pub async fn advance_stage(&self, id: &str, stage: usize) -> Result<Value> {
         self.request(
             Method::POST,
@@ -404,6 +478,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Issue a reusable controller grant for your entrant with teamId, credential and
+    /// controllerWebsocketPath. Request replacement only to revoke a previously issued key.
     pub async fn tournament_credential(&self, id: &str, replace: bool) -> Result<Value> {
         self.request(
             Method::POST,
@@ -413,6 +489,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Register a team with an optional private tournament unlock grant. Returns updated bracket
+    /// detail, including myTeam.
     pub async fn enter_event_with_grant(
         &self,
         id: &str,
@@ -431,6 +509,7 @@ impl PlayerClient {
         )
         .await
     }
+    /// As organizer, close registration and draw the event groups. Returns updated bracket detail.
     pub async fn lock_registration(&self, id: &str) -> Result<Value> {
         self.request(
             Method::POST,
@@ -440,6 +519,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// As organizer, provision the next wave's fixture arenas using its zero-based stage and a
+    /// fixture index from activeWave. Returns updated bracket detail.
     pub async fn prepare_wave(&self, id: &str, stage: usize, fixture: usize) -> Result<Value> {
         self.request(
             Method::POST,
@@ -449,6 +530,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// As organizer, start the prepared wave using its zero-based stage and fixture index. Returns
+    /// updated bracket detail.
     pub async fn start_wave(&self, id: &str, stage: usize, fixture: usize) -> Result<Value> {
         self.request(
             Method::POST,
@@ -458,6 +541,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// As organizer, request a retry for the specified zero-based stage and fixture index. Returns
+    /// updated bracket detail.
     pub async fn retry_event_fixture(
         &self,
         id: &str,
@@ -472,6 +557,8 @@ impl PlayerClient {
         )
         .await
     }
+    /// Read your entrant's teamId, status, current matchId (when assigned), results and champion. Use
+    /// it to follow the same team across fixtures.
     pub async fn participation(&self, id: &str) -> Result<Value> {
         self.request(
             Method::GET,
@@ -481,8 +568,9 @@ impl PlayerClient {
         )
         .await
     }
-    /// Dispatches every snapshot/config to the controller for its current fixture.
-    /// Drop the future to stop and close the controller.
+    /// Follow the entrant across fixtures and return the final participation JSON. setup builds the
+    /// roster setup, play receives session events and participation, and progress receives changes.
+    /// Set replace to revoke an existing key. Drop the future to stop and close the controller.
     pub async fn run_tournament<F, P, S>(
         &self,
         id: &str,
@@ -579,6 +667,8 @@ pub struct LobbySetup {
     sequence: Option<u64>,
 }
 impl LobbySetup {
+    /// Feed each event from the same session into this helper. It sends setup for the first lobby
+    /// roster, readies the team on its matching ACK and returns a matching rejection as an error.
     pub async fn apply(
         &mut self,
         session: &mut crate::Session,

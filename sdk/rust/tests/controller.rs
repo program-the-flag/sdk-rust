@@ -73,6 +73,65 @@ async fn join(peer: &mut Peer, team: Option<&str>) {
 }
 
 #[tokio::test]
+async fn reports_matching_acks_and_running_state_gaps() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut peer = accept_async(tcp).await.unwrap();
+        assert_eq!(command(&mut peer).await["type"], "join");
+        reply(&mut peer, "welcome", 10, json!({
+            "connectionId":"fixture","role":"controller","teamId":"red","phase":"running","connectionMetrics":true
+        })).await;
+        let input = command(&mut peer).await;
+        assert_eq!(input["type"], "unit_inputs");
+        let mut state = json!({"phase":"running","scores":[],"teams":[],"units":[],"flags":[]});
+        reply(&mut peer, "state_snapshot", 11, state.clone()).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        reply(&mut peer, "state_snapshot", 15, state.clone()).await;
+        reply(
+            &mut peer,
+            "ack",
+            15,
+            json!({"acknowledgedSequence":input["sequence"],"appliedTick":16}),
+        )
+        .await;
+        state["phase"] = json!("paused");
+        reply(&mut peer, "state_snapshot", 16, state.clone()).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        state["phase"] = json!("running");
+        reply(&mut peer, "state_snapshot", 17, state).await;
+        let report = command(&mut peer).await;
+        assert_eq!(report["type"], "connection_samples");
+        for samples in [
+            &report["payload"]["ackMs"],
+            &report["payload"]["stateGapMs"],
+        ] {
+            let samples = samples.as_array().unwrap();
+            assert_eq!(samples.len(), 1);
+            assert!(samples[0].as_u64().unwrap() >= 100);
+        }
+    };
+    let client = async {
+        let mut session = Client::controller(url, "red", "fixture")
+            .connect()
+            .await
+            .unwrap();
+        session.send_inputs(vec![]).await.unwrap();
+        loop {
+            if session.next_event().await.unwrap().unwrap().tick == 17 {
+                break;
+            }
+        }
+    };
+    timeout(Duration::from_secs(6), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 #[expect(
     clippy::result_large_err,
     reason = "the WebSocket handshake callback uses Tungstenite's response type"

@@ -114,7 +114,7 @@ impl Decoder {
         };
         if teams.len() > MAX_TEAMS
             || teams.len() != scores.len()
-            || units.len() > MAX_TEAMS * MAX_UNITS_PER_TEAM as usize
+            || units.len() > MAX_TOTAL_UNITS
             || flags.len() > MAX_TEAMS * MAX_FLAGS_PER_TEAM as usize
             || teams.iter().any(|(_, id, seq)| {
                 id.as_deref().is_some_and(|id| !identifier(id))

@@ -1,5 +1,7 @@
 # Program the Flag Rust SDK
 
+[Browse the Rust API reference](API.md). It covers account operations, JSON requests, sessions and protocol types. For searchable methods, fields and enum variants, run `cargo doc --workspace --no-deps --locked` in the standalone checkout and open `target/doc/program_the_flag_sdk/index.html`.
+
 Run the CPU match demo from the standalone SDK or Program the Flag monorepo root.
 
 ```sh
@@ -43,7 +45,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use program_the_flag_sdk::{Client, ConnectOptions, protocol::ServerMessage};
+use program_the_flag_sdk::{Client, ConnectOptions, protocol::{MatchPhase, ServerMessage}};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -52,8 +54,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = client.connect_with(options).await?;
     session.ping("bot-ping").await?;
 
+    let mut ready_sent = false;
     while let Some(event) = session.next_event().await? {
         match event.message {
+            ServerMessage::StateSnapshot(state) => {
+                if state.phase == MatchPhase::Lobby && !ready_sent {
+                    session.set_team_ready(true).await?;
+                }
+                ready_sent = state.phase == MatchPhase::Lobby;
+            }
             ServerMessage::Ack(ack) => println!("Acknowledged command {}", ack.acknowledged_sequence),
             ServerMessage::Pong(pong) => println!("Pong {} at tick {}", pong.nonce, event.tick),
             ServerMessage::ScoreBreak(score) => println!("Countdown {:?}", score.countdown),
@@ -75,8 +84,9 @@ A session becomes available after the server welcomes the requested role and
 team. Read `ServerMessage::MatchConfig` and `StateSnapshot` in the event loop.
 In the lobby, use `configure_team` with unit IDs from the snapshot, wait for
 the next configuration to confirm the setup, then call `set_team_ready(true)`.
-The host starts hosted matches. A readiness-gated practice arena starts when
-the player signals readiness.
+The host starts hosted matches. Every Practice arena starts when its player
+controller signals readiness. A Practice reset preserves your team setup and
+returns to the lobby, where your controller must signal readiness again.
 
 While running, call `send_inputs` with a vector of `protocol::UnitInput`.
 Refresh active controls about every 100 ms, within the configured maximum input

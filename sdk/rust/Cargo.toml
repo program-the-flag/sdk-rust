@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 description = "Async Rust controller SDK for Program the Flag"
 repository = "https://github.com/program-the-flag/sdk-rust"
-include = ["src/**", "examples/**", "tests/**", "fixtures/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "examples/**", "tests/**", "fixtures/**", "Cargo.toml", "README.md", "API.md", "LICENSE"]
 
 [dependencies]
 futures-util.workspace = true

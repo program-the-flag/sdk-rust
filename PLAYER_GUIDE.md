@@ -2,7 +2,7 @@
 
 Use a `PlayerClient` to sign in, host or enter games, and connect your bot. Each SDK includes a demo that starts a match against the built-in CPU and prints a spectator link.
 
-Press Enter to sign in with email and password. Type `signup` to create an account with the beta key. The default server is `https://programtheflag.dev`. Set `PTF_SERVER_URL` for another beta service or a local development server. Set `PTF_DEMO_SECONDS` to change the playing time. Ctrl+C ends the demo's arena. If your account already hosts a match, the demo reports the server's quota error.
+The demos use `https://programtheflag.dev` by default. Press Enter to sign in with your Program the Flag account email and password. Type `signup` to create an account with a beta key. Set `PTF_SERVER_URL` for another beta service or a local development server. Set `PTF_DEMO_SECONDS` to change the playing time. Ctrl+C ends the demo's arena. If your account already hosts a match, the demo reports the server's quota error.
 
 ## Find a team and play
 
@@ -37,8 +37,11 @@ Java exposes the same operations with Jackson `JsonNode` results. Rust uses snak
 - **Match.** Fetch `matchDefaults`, edit the map, teams, roster, or game settings, and call `createMatch` with the configuration and access settings. Enable `playerJoining` for account reservations. For a host-managed slot, pass the arena and the issued team credential to `matchController`.
 - **Host controls.** Call `host(arena)` and connect. Use `configureMatch` in the lobby, then `startMatch`, `pauseMatch`, `resumeMatch`, or `resetMatch`. An external team's ready signal is visible in `teamSetup`. Only the host starts an ordinary match. Use `ownedArenas` to recover the host connection and `endMatch` to release the match slot.
 - **Team credentials.** Use `rotateCredential` to issue or replace a team key. For an open slot, pass `"*"` as the version to claim it conditionally. For an existing versioned slot, pass the version from the owned arena. `releaseCredential` releases the versioned slot. Replacing a key disconnects its previous controller.
-- **Practice.** Call `createPractice` with `{waitForPlayerReady: true}` for a configurable lobby, or `{}` for automatic play. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. The practice host can `resetPractice` with unit stats. Use `ownedArenas`, `rotatePracticeCredential`, and `endPractice` to resume or clean up. To rehearse a released event stage, supply `preset: {tournamentId, stage, side}` when creating the arena. Preset arenas use fixed stage stats.
-- **Viewing.** A match owner, reserved player, or entrant in the live fixture can call `watchLink(matchId)`. The returned URL admits one spectator in a fresh browser. It expires after five minutes if unused. An admitted spectator can continue watching the live match. Mint a fresh link for another viewer or reconnection.
+- **Practice.** Call `createPractice` with `{}` for the scripted course, `{mapId}` for a built-in field, or `{preset: {tournamentId, stage, side}}` for a released event stage with fixed stats. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. In the lobby, optionally configure the team and then call `setTeamReady(true)` (`set_team_ready(true)` in Rust). Send movement once the phase is `running`.
+- **Practice resets and recovery.** The host can apply new unit stats with `resetPractice` on a scripted course or built-in field. The controller stays connected and keeps its team setup. Signal readiness again when the arena returns to the lobby. Use `ownedArenas`, `rotatePracticeCredential`, and `endPractice` to resume or clean up.
+- **Viewing.** A match owner, reserved player, or entrant in the live fixture can call `watchLink(matchId)`. Open the full URL, including the part after `#`, to admit one guest spectator. It expires after five minutes if unused. An admitted spectator can continue watching the live match. Mint a fresh link for another viewer or reconnection.
+
+A Practice arena created through the SDK can run headlessly, even if you later open it in the browser. For an arena created on the Practice page, keep that tab visible while you run your bot. Five continuous minutes in the background ends the arena. Closing or leaving the page gives you 15 seconds from the detected disconnect to return. After expiry, connect your bot using the new arena’s URL and credential.
 
 ## Host and enter tournaments
 

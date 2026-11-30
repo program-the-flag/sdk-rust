@@ -1,10 +1,37 @@
 //! Tokio WebSocket client for hosted teams and private practice arenas.
+//!
+//! Use [`player::PlayerClient`] to sign in, reserve teams, host games and enter tournaments.
+//! Its HTTP methods accept JSON with camelCase keys and return errors through [`player::PlayerError`].
+//! Connect a [`Client`] to get a [`Session`]. Read [`Session::next_event`] for the server tick and a
+//! [`protocol::ServerMessage`]. During running play, send one batch of [`protocol::UnitInput`] values
+//! for your team and correlate the returned sequence with the server acknowledgment or rejection.
+//!
+//! # Hosting with a signed-in account
+//!
+//! ```no_run
+//! # use program_the_flag_sdk::player::{PlayerClient, PlayerError};
+//! # async fn example(api: &PlayerClient) -> Result<(), PlayerError> {
+//! let arena = api.create_match(&serde_json::json!({
+//!     "access": { "visibility": "public" },
+//!     "playerJoining": true,
+//!     "config": api.match_defaults().await?
+//! })).await?;
+//! let host = api.host(&arena)?.connect().await?;
+//! // Run the match here, then release the hosting slot.
+//! host.close().await?;
+//! api.end_match(arena["matchId"].as_str().expect("created match ID")).await?;
+//! # Ok(()) }
+//! ```
+mod connection_metrics;
 pub mod player;
 mod state;
 
+/// Configuration, typed messages, snapshots, movement inputs and wire limits.
 pub use program_the_flag_protocol as protocol;
+/// HTTP headers for a WebSocket handshake configured through [`ConnectOptions`].
 pub use tokio_tungstenite::tungstenite::http::HeaderMap;
 
+use connection_metrics::ConnectionMetrics;
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use protocol::*;
@@ -24,23 +51,30 @@ use tokio_tungstenite::{
     },
 };
 
-const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 const CONTROLLER_CREDENTIAL_HEADER: &str = "x-ptf-controller-credential";
 const CONTROLLER_TEAM_HEADER: &str = "x-ptf-team-id";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Failure to establish or operate a game socket.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Socket I/O failed or the connection timed out.
     #[error("transport error: {0}")]
     Transport(String),
+    /// The WebSocket upgrade was rejected with the supplied HTTP status.
     #[error("WebSocket handshake rejected with HTTP {0}")]
     Handshake(u16),
+    /// A received frame or message violated the game protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The server rejected the join or a command. Inspect the structured payload.
     #[error("{code}: {message}", code = .0.code, message = .0.message)]
     Rejected(ErrorPayload),
+    /// The local command failed validation before transmission.
     #[error("invalid command: {0}")]
     InvalidCommand(String),
+    /// The session is closed and cannot send commands.
     #[error("connection is closed")]
     Closed,
 }
@@ -54,9 +88,12 @@ impl Error {
     }
 }
 
+/// Options applied to one WebSocket handshake.
 #[derive(Default)]
 pub struct ConnectOptions {
+    /// Additional HTTP headers for the WebSocket handshake.
     pub headers: HeaderMap,
+    /// Request countdown notifications for this connection.
     pub score_breaks: bool,
 }
 
@@ -68,6 +105,7 @@ pub struct Client {
 }
 
 impl Client {
+    /// Prepare a team connection using its WebSocket URL, team ID and issued controller key.
     pub fn controller(
         url: impl Into<String>,
         team_id: impl Into<String>,
@@ -81,6 +119,7 @@ impl Client {
         )
     }
 
+    /// Prepare the player connection to a private practice arena using its URL and controller key.
     pub fn practice(url: impl Into<String>, credential: impl Into<String>) -> Self {
         Self::new(url.into(), SessionRole::Practice, None, credential.into())
     }
@@ -111,19 +150,24 @@ impl Client {
         }
     }
 
+    /// Set the diagnostic client name sent at join time and return the updated client.
     pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
         self.join.client_name = Some(name.into());
         self
     }
 
+    /// Return the configured team ID, or "player" for a client with no explicit team ID.
     pub fn team_id(&self) -> &str {
         self.join.team_id.as_deref().unwrap_or("player")
     }
 
+    /// Open a new session using default options and wait up to five seconds for the server welcome.
     pub async fn connect(&self) -> Result<Session, Error> {
         self.connect_with(ConnectOptions::default()).await
     }
 
+    /// Open a new session with extra handshake headers and optional score-break updates. Returns an
+    /// error on timeout, failed handshake or rejected join.
     pub async fn connect_with(&self, options: ConnectOptions) -> Result<Session, Error> {
         timeout(HANDSHAKE_TIMEOUT, self.handshake(options))
             .await
@@ -142,8 +186,13 @@ impl Client {
             .as_ref()
             .map_or("/", |path| path.as_str());
         let separator = if path.contains('?') { '&' } else { '?' };
+        let metrics_query = if self.join.role == SessionRole::Controller {
+            "&connectionMetrics=1"
+        } else {
+            ""
+        };
         uri.path_and_query = Some(
-            format!("{path}{separator}stateFrameVersion=2")
+            format!("{path}{separator}stateFrameVersion=2{metrics_query}")
                 .parse()
                 .map_err(Error::transport)?,
         );
@@ -191,6 +240,8 @@ impl Client {
             tick: 0,
             decoder: Decoder::default(),
             last_request: None,
+            metrics: None,
+            score_breaks: options.score_breaks,
         };
         session.send(ClientMessage::Join(self.join.clone())).await?;
         while let Some(message) = session.read().await? {
@@ -206,6 +257,11 @@ impl Client {
                                         .then(|| self.team_id()) =>
                         {
                             session.tick = envelope.tick;
+                            if welcome.connection_metrics == Some(true)
+                                && self.join.role == SessionRole::Controller
+                            {
+                                session.metrics = Some(ConnectionMetrics::new());
+                            }
                             return Ok(session);
                         }
                         ServerMessage::Error(error) => return Err(Error::Rejected(error)),
@@ -223,44 +279,66 @@ impl Client {
 /// JSON messages and reconstructed binary snapshots share an authoritative server tick.
 #[derive(Debug)]
 pub struct Event {
+    /// Authoritative simulation tick on server messages or latest observed tick on client commands.
     pub tick: u64,
+    /// Decoded server message at this tick.
     pub message: ServerMessage,
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// One welcomed WebSocket. Command methods return the sent sequence number. Read events to
+/// receive acknowledgments or server rejections.
 pub struct Session {
     socket: Option<Socket>,
     sequence: u64,
     tick: u64,
     decoder: Decoder,
     last_request: Option<Instant>,
+    metrics: Option<ConnectionMetrics>,
+    score_breaks: bool,
 }
 
 impl Session {
+    /// As host, apply a complete match configuration in the lobby. Fetch the defaults before editing
+    /// field, teams, roster or timing.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn configure_match(&mut self, config: MatchConfig) -> Result<u64, Error> {
         self.send(ClientMessage::ConfigureMatch(ConfigureMatchPayload {
             config,
         }))
         .await
     }
+    /// As practice host, reset the arena with the supplied radius, movement stats and
+    /// flagSpeedMultiplier. Released-stage presets have fixed stats.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn reset_practice(&mut self, stats: PracticeUnitStats) -> Result<u64, Error> {
         self.send(ClientMessage::ResetPractice(ResetPracticePayload { stats }))
             .await
     }
+    /// As host, start a standard match from its lobby. Check team readiness first if desired.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn start_match(&mut self) -> Result<u64, Error> {
         self.send(ClientMessage::StartMatch(EmptyPayload {})).await
     }
+    /// As host, pause a running standard match and retain the current field state.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn pause_match(&mut self) -> Result<u64, Error> {
         self.send(ClientMessage::PauseMatch(EmptyPayload {})).await
     }
+    /// As host, continue a paused standard match.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn resume_match(&mut self) -> Result<u64, Error> {
         self.send(ClientMessage::ResumeMatch(EmptyPayload {})).await
     }
+    /// As host, reset a standard match to its lobby, clearing scores and team readiness.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn reset_match(&mut self) -> Result<u64, Error> {
         self.send(ClientMessage::ResetMatch(EmptyPayload {})).await
     }
-    /// Returns None after normal closure. A fatal error terminates this session.
+    /// Read the next decoded message with its simulation tick. A recoverable server rejection
+    /// arrives as [`ServerMessage::Error`]. A fatal rejection ends the session with
+    /// [`Error::Rejected`]. A normal close returns `Ok(None)`.
     pub async fn next_event(&mut self) -> Result<Option<Event>, Error> {
         let result = self.receive().await;
         if result.is_err() {
@@ -271,6 +349,7 @@ impl Session {
 
     async fn receive(&mut self) -> Result<Option<Event>, Error> {
         while let Some(message) = self.read().await? {
+            let received_at = self.metrics.as_ref().map(|_| Instant::now());
             match message {
                 Message::Text(text) => {
                     let envelope = parse_envelope(&text)?;
@@ -283,6 +362,32 @@ impl Session {
                         }
                         ServerMessage::StateSnapshot(_) => self.tick = envelope.tick,
                         _ => {}
+                    }
+                    if let Some((metrics, now)) = self.metrics.as_mut().zip(received_at) {
+                        match &envelope.message {
+                            ServerMessage::StateSnapshot(snapshot) => {
+                                metrics.snapshot(snapshot.phase == MatchPhase::Running, now)
+                            }
+                            ServerMessage::MatchConfig(_) => metrics.reset_snapshot(),
+                            ServerMessage::ScoreBreak(payload) => {
+                                metrics.countdown(payload.countdown.is_some());
+                                if !self.score_breaks {
+                                    continue;
+                                }
+                            }
+                            ServerMessage::Ack(payload) => metrics.ack(
+                                payload.acknowledged_sequence,
+                                now,
+                                payload.applied_tick.is_some(),
+                            ),
+                            ServerMessage::Error(payload) => {
+                                if let Some(sequence) = payload.related_sequence {
+                                    metrics.ack(sequence, now, false);
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.report_metrics(now).await?;
                     }
                     return Ok(Some(Event {
                         tick: envelope.tick,
@@ -303,6 +408,10 @@ impl Session {
                     Decoded::Stale => {}
                     Decoded::Snapshot(tick, snapshot) => {
                         self.tick = tick;
+                        if let Some((metrics, now)) = self.metrics.as_mut().zip(received_at) {
+                            metrics.snapshot(snapshot.phase == MatchPhase::Running, now);
+                            self.report_metrics(now).await?;
+                        }
                         return Ok(Some(Event {
                             tick,
                             message: ServerMessage::StateSnapshot(snapshot),
@@ -313,6 +422,17 @@ impl Session {
             }
         }
         Ok(None)
+    }
+
+    async fn report_metrics(&mut self, now: Instant) -> Result<(), Error> {
+        if let Some(report) = self
+            .metrics
+            .as_mut()
+            .and_then(|metrics| metrics.take_report(now))
+        {
+            self.send(ClientMessage::ConnectionSamples(report)).await?;
+        }
+        Ok(())
     }
 
     async fn read(&mut self) -> Result<Option<Message>, Error> {
@@ -348,6 +468,7 @@ impl Session {
         if sequence > MAX_WIRE_INTEGER {
             return Err(Error::protocol("sequence limit reached"));
         }
+        let is_input = matches!(message, ClientMessage::UnitInputs(_));
         let text = serde_json::to_string(&ClientEnvelope {
             protocol_version: PROTOCOL_VERSION,
             sequence,
@@ -356,6 +477,9 @@ impl Session {
         })
         .map_err(Error::protocol)?;
         self.sequence = sequence;
+        if is_input && let Some(metrics) = &mut self.metrics {
+            metrics.sent(sequence, Instant::now());
+        }
         if let Err(error) = socket.send(Message::text(text)).await {
             self.socket.take();
             return Err(Error::transport(error));
@@ -363,6 +487,11 @@ impl Session {
         Ok(sequence)
     }
 
+    /// Send a batch for your team during running play, once per unit ID. Each axis must be finite and
+    /// within [-1, 1]. Refresh active controls within 250 ms of simulation time and respect
+    /// maxInputRateHz.
+    /// Returns the sent sequence, which can be matched to an input acknowledgment and its applied tick.
+    /// Invalid axes and blank or duplicate IDs return [`Error::InvalidCommand`] before transmission.
     pub async fn send_inputs(&mut self, inputs: Vec<UnitInput>) -> Result<u64, Error> {
         let mut ids = HashSet::new();
         for input in &inputs {
@@ -377,15 +506,24 @@ impl Session {
             .await
     }
 
+    /// Set your team's lobby display name and unit names or starting positions. Omitted fields keep
+    /// their current values. During a round-ending countdown only starting-position changes are
+    /// allowed.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn configure_team(&mut self, setup: ConfigureTeamPayload) -> Result<u64, Error> {
         self.send(ClientMessage::ConfigureTeam(setup)).await
     }
 
+    /// Set or clear your team's lobby readiness. In practice, setting true starts play,
+    /// including after a reset.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn set_team_ready(&mut self, ready: bool) -> Result<u64, Error> {
         self.send(ClientMessage::SetTeamReady(SetTeamReadyPayload { ready }))
             .await
     }
 
+    /// Send a nonce to be echoed in a pong. Use the matching nonce to measure round-trip time.
+    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn ping(&mut self, nonce: impl Into<String>) -> Result<u64, Error> {
         self.send(ClientMessage::Ping(PingPayload {
             nonce: nonce.into(),
@@ -393,6 +531,8 @@ impl Session {
         .await
     }
 
+    /// Consume the session and send a normal WebSocket close. Reconnect with the reusable client to
+    /// start a new session.
     pub async fn close(mut self) -> Result<(), Error> {
         if let Some(mut socket) = self.socket.take() {
             socket.close(None).await.map_err(Error::transport)?;
