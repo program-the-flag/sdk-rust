@@ -2,19 +2,40 @@
 
 [Browse the Rust API reference](API.md). It covers account operations, JSON requests, sessions and protocol types. For searchable methods, fields and enum variants, run `cargo doc --workspace --no-deps --locked` in the standalone checkout and open `target/doc/program_the_flag_sdk/index.html`.
 
-Run the CPU match demo from the standalone SDK or Program the Flag monorepo root.
+## Play from this SDK
+
+For a local game, set `PTF_SERVER_URL` to the origin of the player's homepage. Run `cargo fetch --locked` from this checkout, then choose a journey.
 
 ```sh
-cargo run --locked -p program-the-flag-sdk --example demo
+cargo run --locked -p program-the-flag-sdk --example demo -- practice
+cargo run --locked -p program-the-flag-sdk --example demo -- host
+cargo run --locked -p program-the-flag-sdk --example demo -- join LOBBY_ID
 ```
 
-Use `PlayerClient` for terminal sign-in, match discovery, hosting, team reservations, tournaments, and practice. The demo prints a browser link when the match starts. The standalone checkout includes `PLAYER_GUIDE.md` with the player API workflows.
+Edit `controls` in `sdk/rust/examples/demo.rs` to change your strategy. Use the watch URL printed by the command. Keep the process running until you finish watching. Ctrl+C releases the Practice arena or hosted match. A guest needs a separate single-use link (`--guest-link`).
+
+Join accepts the full ID or the unique eight-character ID in Games and obtains a fresh team key. To play again, run the same controller with the new ID. For an existing reservation, Games provides a command with your private environment. Pass `--replace` only to revoke its current key and disconnect its bot. Private lobbies accept `PTF_MATCH_PASSWORD`. See [player workflows](PLAYER_GUIDE.md).
+
+The website has walkthroughs for [Practice](https://programtheflag.dev/how-to-play.html#practice), [hosting](https://programtheflag.dev/how-to-play.html#host), and [joining](https://programtheflag.dev/how-to-play.html#connect). For a local game, open those paths on your local origin.
+
+The demo moves the first unit on your team in a circle on open grass. It sends steady forward and turn inputs, and waits while that unit is jailed.
 
 For tournaments, register your team in the bracket or through the SDK. To connect manually, use the URL, team ID, and key issued for your team. The controller example reconnects with those values across fixtures. For automatic fixture following with `run_tournament`, see the player guide in `PLAYER_GUIDE.md`.
 
 Control a hosted team or the player team in a private practice arena using Tokio.
 The SDK uses the same protocol-v2 types as the server. It accepts local `ws://`
 and secure `wss://` endpoints. The TLS backend uses the platform trust store.
+
+## Browser-local Practice
+
+Sign in and open [Local Practice](https://programtheflag.dev/local_practice). Choose a map, then run `cargo run --example controller -- --local-practice` from the SDK checkout. Paste the printed code, choose **Connect bot**, and allow loopback access. The example joins the lobby, signals readiness, and moves units while you watch in the same tab. For your own strategy, accept a session and run your usual event loop.
+
+```rust
+let listener = program_the_flag_sdk::local_practice::Listener::bind().await?;
+println!("Pairing code: {}", listener.code());
+let client = program_the_flag_sdk::Client::local_practice();
+let mut session = listener.accept(&client).await?;
+```
 
 ## Run the example
 
@@ -31,7 +52,7 @@ cargo run -p program-the-flag-sdk --example controller
 
 For practice, set `PTF_ROLE=practice` and use the practice endpoint and
 credential. The example picks the `player` team automatically. It signals
-readiness in the lobby and moves its available units forward while running.
+readiness in the lobby and moves one unit in a circle while running.
 The practice page provides the command with the arena's values filled in.
 
 ## Write a controller
@@ -91,8 +112,10 @@ returns to the lobby, where your controller must signal readiness again.
 While running, call `send_inputs` with a vector of `protocol::UnitInput`.
 Refresh active controls about every 100 ms, within the configured maximum input
 rate. The server neutralizes stale inputs after 250 ms of simulation time.
-Commands return their sequence number. ACKs identify that number and an optional
-applied tick. A score break contains a countdown with the scoring team IDs,
+Commands return their sequence number. An input ACK identifies that sequence and the
+earliest eligible simulation tick. A newer batch from your team can supersede the
+accepted inputs before that tick. A successful ping returns a pong with your nonce.
+A score break contains a countdown with the scoring team IDs,
 seconds remaining, and field-reset flag. `None` clears the break.
 
 A round-ending capture opens a five-second placement window. Use the team

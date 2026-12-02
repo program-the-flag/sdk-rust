@@ -23,6 +23,7 @@
 //! # Ok(()) }
 //! ```
 mod connection_metrics;
+pub mod local_practice;
 pub mod player;
 mod state;
 
@@ -122,6 +123,11 @@ impl Client {
     /// Prepare the player connection to a private practice arena using its URL and controller key.
     pub fn practice(url: impl Into<String>, credential: impl Into<String>) -> Self {
         Self::new(url.into(), SessionRole::Practice, None, credential.into())
+    }
+
+    /// Prepare a Practice controller for [`local_practice::Listener::accept`].
+    pub fn local_practice() -> Self {
+        Self::practice("", "")
     }
 
     fn new(url: String, role: SessionRole, team_id: Option<String>, credential: String) -> Self {
@@ -234,6 +240,16 @@ impl Client {
                 }
                 other => Error::transport(other),
             })?;
+        self.join_socket(socket, self.join.clone(), options.score_breaks)
+            .await
+    }
+
+    async fn join_socket(
+        &self,
+        socket: Socket,
+        join: JoinPayload,
+        score_breaks: bool,
+    ) -> Result<Session, Error> {
         let mut session = Session {
             socket: Some(socket),
             sequence: 0,
@@ -241,9 +257,9 @@ impl Client {
             decoder: Decoder::default(),
             last_request: None,
             metrics: None,
-            score_breaks: options.score_breaks,
+            score_breaks,
         };
-        session.send(ClientMessage::Join(self.join.clone())).await?;
+        session.send(ClientMessage::Join(join)).await?;
         while let Some(message) = session.read().await? {
             match message {
                 Message::Text(text) => {
@@ -288,7 +304,7 @@ pub struct Event {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// One welcomed WebSocket. Command methods return the sent sequence number. Read events to
-/// receive acknowledgments or server rejections.
+/// receive acknowledgments, pong replies or server rejections.
 pub struct Session {
     socket: Option<Socket>,
     sequence: u64,
@@ -490,7 +506,8 @@ impl Session {
     /// Send a batch for your team during running play, once per unit ID. Each axis must be finite and
     /// within [-1, 1]. Refresh active controls within 250 ms of simulation time and respect
     /// maxInputRateHz.
-    /// Returns the sent sequence, which can be matched to an input acknowledgment and its applied tick.
+    /// Returns the sequence used by the input acknowledgment. Its `applied_tick` is the earliest
+    /// eligible tick. A newer batch from the same team can supersede these inputs before then.
     /// Invalid axes and blank or duplicate IDs return [`Error::InvalidCommand`] before transmission.
     pub async fn send_inputs(&mut self, inputs: Vec<UnitInput>) -> Result<u64, Error> {
         let mut ids = HashSet::new();
@@ -522,8 +539,8 @@ impl Session {
             .await
     }
 
-    /// Send a nonce to be echoed in a pong. Use the matching nonce to measure round-trip time.
-    /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
+    /// Send a ping and return its connection-local sequence. Read [`Self::next_event`] for
+    /// [`ServerMessage::Pong`] with the same nonce to measure round-trip time.
     pub async fn ping(&mut self, nonce: impl Into<String>) -> Result<u64, Error> {
         self.send(ClientMessage::Ping(PingPayload {
             nonce: nonce.into(),

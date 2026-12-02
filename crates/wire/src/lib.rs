@@ -39,7 +39,8 @@ pub const MAX_TERRAIN_PATCHES: usize = 128;
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
 /// Largest integer that remains exact on JavaScript protocol clients.
 pub const MAX_WIRE_INTEGER: u64 = 9_007_199_254_740_991;
-/// Maximum width or height of the field in world units.
+/// Maximum width or height of an authored [`MapDefinition`], in world units.
+/// A manually configured match field can be up to 10,000 units on each axis.
 pub const MAX_FIELD_DIMENSION: f32 = 9_000.0;
 
 const fn default_max_input_rate_hz() -> u16 {
@@ -497,7 +498,8 @@ pub struct TerrainPatch {
     /// Higher values take precedence among overlapping terrain effects.
     #[serde(default)]
     pub priority: i16,
-    /// Optional movement and hazard properties overriding the surface defaults.
+    /// Required for every non-wall patch in a resolved match configuration. Omit for walls.
+    /// When expanding an authored map, the server fills in the effect from the surface kind.
     #[serde(default)]
     pub effect: Option<TerrainEffect>,
 }
@@ -662,7 +664,7 @@ pub enum ServerMessage {
     GameEvent(GameEvent),
     /// An optional score countdown begins, changes or clears.
     ScoreBreak(ScoreBreakPayload),
-    /// Identifies the accepted command and optional input application tick.
+    /// Identifies the accepted command and, for inputs, the earliest eligible simulation tick.
     Ack(AckPayload),
     /// Server rejection including a machine-readable reason.
     Error(ErrorPayload),
@@ -1016,7 +1018,8 @@ pub enum GameEventKind {
 pub struct AckPayload {
     /// Client command sequence accepted by the server.
     pub acknowledged_sequence: u64,
-    /// Simulation tick at which inputs apply, or null for a command without an application tick.
+    /// Earliest simulation tick eligible to use the accepted inputs. A newer batch from the
+    /// same team can supersede them before that tick. `None` for other commands.
     pub applied_tick: Option<u64>,
 }
 

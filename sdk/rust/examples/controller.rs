@@ -6,6 +6,18 @@ use std::{env, error::Error};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    if env::args().skip(1).any(|arg| arg == "--local-practice")
+        || env::var("PTF_ROLE").as_deref() == Ok("local")
+    {
+        let listener = program_the_flag_sdk::local_practice::Listener::for_origin(
+            &env::var("PTF_LOCAL_ORIGIN").unwrap_or_else(|_| "https://programtheflag.dev".into()),
+        )
+        .await?;
+        println!("Pairing code: {}", listener.code());
+        let client = Client::local_practice();
+        let mut session = listener.accept(&client).await?;
+        return play(&client, &mut session).await;
+    }
     let url = env::var("PTF_URL")?;
     let credential = env::var("PTF_CREDENTIAL")?;
     let tournament = url.contains("/ws/v2/tournaments/");
@@ -44,15 +56,17 @@ async fn play(
     session: &mut program_the_flag_sdk::Session,
 ) -> Result<(), Box<dyn Error>> {
     let mut ready_sent = false;
-    let mut input_interval = 1;
-    let mut last_input_tick = None;
+    let mut interval = std::time::Duration::from_millis(100);
+    let mut next_input = tokio::time::Instant::now();
+    let mut acknowledged = false;
     while let Some(event) = session.next_event().await? {
         match event.message {
             ServerMessage::MatchConfig(config) => {
-                input_interval = u64::from(config.tick_rate_hz.div_ceil(config.max_input_rate_hz));
+                interval = std::time::Duration::from_secs_f64(
+                    1.0 / f64::from(config.max_input_rate_hz.clamp(1, 20)),
+                );
             }
             ServerMessage::StateSnapshot(state) if state.phase == MatchPhase::Lobby => {
-                last_input_tick = None;
                 if !ready_sent {
                     session.set_team_ready(true).await?;
                     ready_sent = true;
@@ -60,26 +74,29 @@ async fn play(
             }
             ServerMessage::StateSnapshot(state) => {
                 ready_sent = false;
-                if state.phase != MatchPhase::Running
-                    || last_input_tick.is_some_and(|last| {
-                        event.tick >= last && event.tick - last < input_interval
-                    })
-                {
+                let now = tokio::time::Instant::now();
+                if state.phase != MatchPhase::Running || now < next_input {
                     continue;
                 }
+                next_input = now + interval;
                 let inputs = state
                     .units
                     .into_iter()
-                    .filter(|unit| unit.team_id == client.team_id() && !unit.jailed)
+                    .find(|unit| unit.team_id == client.team_id())
+                    .filter(|unit| !unit.jailed)
+                    .into_iter()
                     .map(|unit| UnitInput {
                         unit_id: unit.id,
-                        forward: 1.0,
+                        forward: 0.5,
                         lateral: 0.0,
-                        turn: 0.0,
+                        turn: 0.75,
                     })
                     .collect();
                 session.send_inputs(inputs).await?;
-                last_input_tick = Some(event.tick);
+            }
+            ServerMessage::Ack(ack) if !acknowledged && ack.applied_tick.is_some() => {
+                acknowledged = true;
+                println!("Input acknowledged at tick {}", ack.applied_tick.unwrap());
             }
             ServerMessage::Error(error) => eprintln!("{}: {}", error.code, error.message),
             _ => {}

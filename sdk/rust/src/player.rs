@@ -34,6 +34,7 @@ pub struct PlayerClient {
     origin: Url,
     http: reqwest::Client,
     cookie: Mutex<Option<header::HeaderValue>>,
+    capacity_retry: Option<Box<dyn Fn(Duration) + Send + Sync>>,
 }
 
 impl PlayerClient {
@@ -59,7 +60,12 @@ impl PlayerClient {
             origin,
             http,
             cookie: Mutex::new(None),
+            capacity_retry: None,
         })
+    }
+    /// Report the wait before a match or Practice creation retries after a capacity rejection.
+    pub fn on_capacity_retry(&mut self, listener: impl Fn(Duration) + Send + Sync + 'static) {
+        self.capacity_retry = Some(Box::new(listener));
     }
     fn url(&self, path: &str) -> Result<Url> {
         let url = self
@@ -102,6 +108,8 @@ impl PlayerClient {
         body: Option<Value>,
         extra: &[(&str, &str)],
     ) -> Result<Value> {
+        let creating =
+            method == Method::POST && matches!(path.as_str(), "matches" | "practice-arenas");
         let mut req = self
             .http
             .request(method, self.url(&format!("/api/v2/{path}"))?)
@@ -112,16 +120,44 @@ impl PlayerClient {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let res = req.send().await?;
-        let status = res.status();
-        if !status.is_success() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let res = loop {
+            let res = req
+                .try_clone()
+                .expect("JSON request is reusable")
+                .send()
+                .await?;
+            let status = res.status();
+            if status.is_success() {
+                break res;
+            }
+            let seconds = res
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(5);
             let error: Value = res.json().await.unwrap_or(Value::Null);
+            if creating
+                && status.as_u16() == 503
+                && error["code"] == "cpu_capacity"
+                && (1..=30).contains(&seconds)
+                && tokio::time::Instant::now() + Duration::from_secs(seconds) <= deadline
+            {
+                let wait = Duration::from_secs(seconds);
+                if let Some(listener) = &self.capacity_retry {
+                    listener(wait);
+                }
+                tokio::time::sleep(wait).await;
+                if tokio::time::Instant::now() < deadline {
+                    continue;
+                }
+            }
             return Err(PlayerError::Api {
                 status: status.as_u16(),
                 code: error["code"].as_str().unwrap_or("http_error").into(),
                 message: error["message"].as_str().unwrap_or("Request failed").into(),
             });
-        }
+        };
         for value in res.headers().get_all(header::SET_COOKIE) {
             if let Some(pair) = value.to_str().ok().and_then(|v| v.split(';').next())
                 && let Some(token) = pair.strip_prefix("__Host-ptf-session=")
@@ -311,9 +347,11 @@ impl PlayerClient {
         )
         .await
     }
-    /// As match owner, issue or replace a team's controller key. Use "*" to claim an open slot or its
-    /// current credentialVersion to replace a specific key. Returns teamId, credential and its
-    /// version. Replacement disconnects the previous controller.
+    /// Issue a team key as match owner. With `playerJoining` enabled, use `Some("*")` to claim
+    /// only an open slot, its current `credentialVersion` to replace that key, or `None` for
+    /// unconditional rotation. The response includes the new `credentialVersion`.
+    /// With `playerJoining` disabled (the default), rotation ignores the condition and returns
+    /// only `teamId` and `credential`. Replacing a key disconnects its previous controller.
     pub async fn rotate_credential(
         &self,
         id: &str,
@@ -341,8 +379,8 @@ impl PlayerClient {
         )
         .await
     }
-    /// As match owner, release a team slot using its current credentialVersion. A stale version fails
-    /// the precondition. Success has an empty response body.
+    /// As owner of a lobby with `playerJoining` enabled, reopen a team slot using its current
+    /// `credentialVersion`. A stale version fails the precondition. Success has an empty body.
     pub async fn release_credential(
         &self,
         id: &str,
@@ -422,6 +460,8 @@ impl PlayerClient {
     }
     /// As organizer, create an event with a title, four entries in `event.stages`, optional
     /// `event.manualAdvancement` and access settings. Returns the tournament, including id, config and rounds.
+    /// Stage settings accept only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`,
+    /// `jailLockSeconds` and `roster`. Use the stage's `map` for geometry.
     pub async fn create_tournament(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "tournament".into(), Some(setup.clone()), &[])
             .await

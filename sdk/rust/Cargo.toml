@@ -8,6 +8,7 @@ repository = "https://github.com/program-the-flag/sdk-rust"
 include = ["src/**", "examples/**", "tests/**", "fixtures/**", "Cargo.toml", "README.md", "API.md", "LICENSE"]
 
 [dependencies]
+getrandom = "=0.4.3"
 futures-util.workspace = true
 program-the-flag-protocol = { path = "../../crates/wire", version = "=0.1.0" }
 percent-encoding = "=2.3.2"

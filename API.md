@@ -29,11 +29,12 @@ Keys are case-sensitive. Keep identifiers and credentials as strings. The follow
 | --- | --- |
 | Match setup | Required `access` is `{"visibility":"public"}` or `{"visibility":"private","password":"private-game-password"}`. Set `playerJoining` to enable reservations. For overrides, use `settings` for top-level match settings and `map` for a map definition. |
 | Match configuration | Includes `field: {width, height}`, simulation and broadcast rates (`tickRateHz`, `updateRateHz`), `maxInputRateHz`, `teams`, `roster`, `terrain`, `flagsPerTeam`, `jailLockSeconds` and `seed`. Each team has an `id`, `territory`, `jail` and flag bases. Read the current defaults before changing any values. |
+| Field and terrain | Authored maps allow up to 9,000 units on each axis. The server generates terrain effects from the map's surface kinds. A manually configured field allows up to 10,000 units on each axis. Supply an `effect` for every non-wall terrain patch in a full configuration and omit it for walls. |
 | Match listing | Select `gameId` from the listing and `teamId` from `playerJoining.openTeams[]`. Your reservation, when present, is `playerJoining.ownTeam` with a `claimId`. |
 | Reservation | `{teamId, name, claimId, controllerWebsocketPath, credential}`. Give the whole object to the controller factory. Keep the replacement identifiers returned when resuming. |
 | Owned arena | `arenaId`, `kind`, `hostWebsocketPath`, `controllerWebsocketPath` and `teams[]`. Team entries expose `teamId`, `hasCredential` and, when applicable, `credentialVersion` and `playerClaimed`. |
 | Practice | Create a lobby with `{}` for the scripted course, `{"mapId":"grass_field"}` for a built-in field, or `{"preset":{"tournamentId":"…","stage":0,"side":0}}` for a released stage. The response includes `arenaId`, both socket paths and `controllerCredential`. An ordinary reset takes `radius`, `topSpeed`, `forwardAcceleration`, `rearwardAcceleration`, `lateralAcceleration`, `angularAcceleration` and `flagSpeedMultiplier`. |
-| Tournament setup | `event` has a `title`, four `stages` and optional `manualAdvancement`. Each stage includes a `name` and can supply `map` and `settings`. The top-level `access` controls visibility. |
+| Tournament setup | `event` has a `title`, four `stages` and optional `manualAdvancement`. Each stage includes a `name`. Its `settings` accepts only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`, `jailLockSeconds` and `roster`. Use the stage's `map` to change the field or terrain. The top-level `access` controls visibility. |
 | Bracket detail | `tournament.rounds[stage][fixture]` holds teams, scores and the winner. `activeWave` is null or `{stage, fixtures}`. `liveFixtures[]` gives each arena's stage, index, watch path and phase. `myTeam` is null until registration. |
 | Entrant progress | `{teamId, status, matchId, results, champion, tournamentCredential}`. Status is `waiting`, `playable`, `eliminated` or `complete`. A non-null `matchId` identifies the current fixture. |
 
@@ -64,8 +65,8 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | `match_defaults` | Fetch the complete default match configuration, including field, teams, roster and rates. Use it as the starting configuration for a new match. |
 | `create_match` | Host a match. Supply access, optional config from match defaults, and playerJoining to open reservations. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath and controllerCredentials. |
 | `end_match` | Close the match identified by matchId and release the owner's hosting slot. Success has an empty response body. |
-| `rotate_credential` | As match owner, issue or replace a team's controller key. Use `*` to claim an open slot or its current credentialVersion to replace a specific key. Returns teamId, credential and its version. Replacement disconnects the previous controller. |
-| `release_credential` | As match owner, release a team slot using its current credentialVersion. A stale version fails the precondition. Success has an empty response body. |
+| `rotate_credential` | Issue a team key as match owner. With `playerJoining` enabled, use `Some("*")` to claim only an open slot, the current `credentialVersion` to replace that key, or `None` for unconditional rotation. The response includes the new version. With `playerJoining` disabled (the default), rotation ignores the condition and returns only `teamId` and `credential`. Replacing a key disconnects its previous controller. |
+| `release_credential` | As owner of a lobby with `playerJoining` enabled, reopen a team slot using its current `credentialVersion`. A stale version fails the precondition. Success has an empty response body. |
 
 ### Practice
 
@@ -114,7 +115,7 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 
 Use `Client::controller(url, team_id, credential)` or `Client::practice(url, credential)` for direct connections. `with_client_name` sets the join label and `team_id` exposes the selected team. Await `connect()` or `connect_with(ConnectOptions)` for a welcomed `Session`. Options take a `HeaderMap` and a `score_breaks` flag.
 
-Each command that sends a game message returns its connection-local sequence on a successful send. Await `Session::next_event()` to match it to `ServerMessage::Ack` or a recoverable `ServerMessage::Error`. Each `Event` carries a server tick and a typed message. A normal close yields `Ok(None)`. A fatal error ends the session with an `Error`. Use a fresh `player::LobbySetup` per session and feed its `apply` method each event to configure and ready a roster automatically.
+Each command that sends a game message returns its connection-local sequence on a successful send. Await `Session::next_event()` for the server's reply. Match a game command's sequence to `ServerMessage::Ack` or a recoverable `ServerMessage::Error`. A successful `ping` produces `ServerMessage::Pong`, which you match by nonce. Each `Event` carries a server tick and a typed message. A normal close yields `Ok(None)`. A fatal error ends the session with an `Error`. Use a fresh `player::LobbySetup` per session and feed its `apply` method each event to configure and ready a roster automatically.
 
 | Command | Role and behavior |
 | --- | --- |
@@ -130,6 +131,10 @@ Each command that sends a game message returns its connection-local sequence on 
 | `ping` | Send a nonce to be echoed in a pong. Use the matching nonce to measure round-trip time. |
 | `close` | Close this connection and release its transport. A subsequent connection starts a new command sequence. |
 
+### Browser Local Practice
+
+Call `local_practice::Listener::bind().await?` and display `listener.code()`. For a development page use `Listener::for_origin(origin)` with its exact origin. Pass `&Client::local_practice()` to `listener.accept(...).await?` to receive the usual `Session`. Read the roster, optionally configure your team, send readiness and use the same event loop for movement. Dropping the listener before pairing cancels the invitation.
+
 ## Protocol types and units
 
 Open `protocol` in rustdoc for the full index of configuration types, enums, messages, geometry helpers and protocol limits. Use `ClientMessage` and `ServerMessage` to inspect the payload carried by each wire message.
@@ -137,4 +142,4 @@ Open `protocol` in rustdoc for the full index of configuration types, enums, mes
 - **Steering.** `UnitInput` identifies one roster unit. All three axes are finite values from −1 to 1. Positive forward accelerates along its facing, positive lateral accelerates toward its local right, and positive turn rotates clockwise. Batch distinct owned units in a single command.
 - **State.** `StateSnapshot` contains the phase, scores, team connections, units and flags at the event tick. `UnitState` positions use field units, velocities use field units per second, and heading uses radians. World X increases right and Y down. A heading of zero faces right. Use the optional carrying flag ID on a unit or the optional carrier ID on a flag to track possession.
 - **Setup.** `UnitSetup` uses actual snapshot unit IDs. A starting position is a world-space center inside team territory. `ConfigureTeamPayload` can update the team name or selected units. Changing setup clears lobby readiness.
-- **Replies.** `AckPayload` identifies the command sequence and optional input application tick. `PongPayload` echoes the ping nonce. An absent countdown in `ScoreBreakPayload` clears the score-break display.
+- **Replies.** `AckPayload` identifies the accepted sequence. For inputs it also gives the earliest eligible simulation tick. A newer batch from the same team can supersede the inputs before that tick. `PongPayload` echoes the ping nonce. An absent countdown in `ScoreBreakPayload` clears the score-break display.
