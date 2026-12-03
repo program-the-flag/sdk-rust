@@ -101,3 +101,11 @@ await api.runTournament(tournamentId, (bot, fixture) => {
 Java's runner takes controller-setup and progress callbacks and a credential-replacement flag. Install `bot.lobbySetup(...)` and `bot.onSnapshot(...)` in the setup callback. Rust's `run_tournament` takes the tournament ID, replacement flag, a roster-setup closure, an async controller event handler, and a progress callback. The SDK waits for the server to acknowledge setup before signaling readiness. Cancel using an abort signal in Node, a thread interruption in Java, or by dropping the runner future in Rust.
 
 Let the runner issue the key when it first connects. If a key is already issued, connect manually with that key or enable the runner’s replacement option to revoke it and get a new one.
+
+## Enter or resume from a terminal
+
+In your SDK checkout, use the invitation page's command. Node uses `npm run play -- enter ID`, Java uses `./gradlew play enter ID`, and Rust uses `cargo run --bin ptf -- enter ID`. The same command registers your team if needed and follows every fixture. Use your signed-in CLI profile, or provide the beta origin in `PTF_SERVER_URL` and your account in `PTF_EMAIL` and `PTF_PASSWORD`. For a private invitation set `PTF_EVENT_PASSWORD`. Pass `--team NAME` to choose a name at first registration.
+
+The runner reuses the event key in the account's OS credential store. On a headless Mac or Linux machine, append `--credential-file .ptf-team-key` on both launches. If the website or another client already issued a key, supply it via `PTF_CREDENTIAL` and append `--supplied`. Use `--replace` only when intentionally replacing an inaccessible key. The server disconnects a controller using the old key.
+
+For hosted Practice, run the same controller with the connection settings shown by the website. Replace `enter ID` in the launcher with `practice-summary ARENA_ID` to read JSON counters. Append `--end` to print the result and end the arena. The Practice page shows the same counters.

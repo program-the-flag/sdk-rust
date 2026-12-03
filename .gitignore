@@ -4,3 +4,5 @@ dist/
 .gradle/
 build/
 target/
+
+.ptf-team-key

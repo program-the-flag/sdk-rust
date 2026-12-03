@@ -1,0 +1,625 @@
+use crate::{
+    Result,
+    app::{Action, App, Item, Page, TAB_LABELS, View},
+    bot::Journal,
+};
+use ratatui::{
+    Frame,
+    crossterm::{
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+            KeyEventKind, KeyModifiers,
+        },
+        execute,
+    },
+    layout::{Constraint, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Text},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+};
+use std::{io::stdout, time::Duration};
+use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
+
+enum Request {
+    Select(Item),
+    CancelForm,
+    Perform(Action, Vec<Zeroizing<String>>),
+    Refresh,
+}
+
+enum Update {
+    PracticeReady(String),
+    MatchDetails(String, Vec<String>),
+    View(Box<View>, String),
+    Activity(String),
+    Notice(String),
+    Exit(String),
+}
+
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(stdout(), DisableBracketedPaste);
+        ratatui::restore();
+    }
+}
+
+struct Form {
+    item: Item,
+    answers: Vec<Zeroizing<String>>,
+    input: Zeroizing<String>,
+    editing: bool,
+}
+
+impl Form {
+    fn new(item: Item) -> Self {
+        let input = Zeroizing::new(
+            item.fields
+                .first()
+                .map(|field| field.default.clone())
+                .unwrap_or_default(),
+        );
+        Self {
+            item,
+            input,
+            answers: Vec::new(),
+            editing: false,
+        }
+    }
+
+    fn type_text(&mut self, input: &str) {
+        if self.item.fields.get(self.answers.len()).is_none() {
+            return;
+        }
+        if !self.editing {
+            self.input.clear();
+            self.editing = true;
+        }
+        for c in input
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(8192usize.saturating_sub(self.input.chars().count()))
+        {
+            self.input.push(c);
+        }
+    }
+
+    fn next(&mut self) -> bool {
+        if self.answers.len() == self.item.fields.len() {
+            return true;
+        }
+        self.answers.push(std::mem::take(&mut self.input));
+        if let Some(field) = self.item.fields.get(self.answers.len()) {
+            self.input = Zeroizing::new(field.default.clone());
+            self.editing = false;
+        }
+        self.answers.len() == self.item.fields.len() && !self.item.confirm
+    }
+}
+
+struct Ui {
+    view: View,
+    selection: ListState,
+    form: Option<Form>,
+    busy: bool,
+    notice: String,
+    activity: String,
+    log_offset: u16,
+}
+
+pub async fn run(starter: Option<std::path::PathBuf>) -> Result<()> {
+    let journal = Journal::default();
+    let app = App::new(journal.clone(), starter)?;
+    let mut terminal = ratatui::try_init()?;
+    let _guard = TerminalGuard;
+    execute!(stdout(), EnableBracketedPaste)?;
+    let (requests, rx) = mpsc::channel(1);
+    let (tx, mut updates) = mpsc::channel(16);
+    let (cancel, signal) = watch::channel(false);
+    let worker = tokio::spawn(worker(app, rx, tx, signal));
+    let mut ui = Ui {
+        view: View {
+            page: Page::Main,
+            prompt: None,
+            header: "Connecting…".into(),
+            details: vec![],
+            items: vec![],
+            watch_url: None,
+        },
+        selection: ListState::default().with_selected(Some(0)),
+        form: None,
+        busy: true,
+        notice: String::new(),
+        activity: String::new(),
+        log_offset: 0,
+    };
+    let mut frames = tokio::time::interval(Duration::from_millis(65));
+    let summary = loop {
+        while let Ok(update) = updates.try_recv() {
+            match update {
+                Update::View(mut view, notice) => {
+                    let reset = ui.view.page != view.page;
+                    if !reset && let Some(previous) = ui.selection.selected().and_then(|i| ui.view.items.get(i))
+                        && let Some(index) = view.items.iter().position(|item| item.label == previous.label) {
+                        ui.selection.select(Some(index));
+                    }
+                    ui.form = view.prompt.take().map(Form::new);
+                    ui.view = *view;
+                    ui.notice = notice;
+                    ui.busy = false;
+                    if reset {
+                        ui.selection.select(Some(0));
+                        ui.log_offset = 0;
+                    }
+                    ui.clamp_selection();
+                }
+                Update::MatchDetails(id, details) => {
+                    if ui.view.page == Page::RunningMatch(id) {
+                        ui.view.details = details;
+                    }
+                }
+                Update::PracticeReady(id) => {
+                    if ui.view.page == Page::Practice && ui.form.is_none() && !ui.busy
+                        && let Some(index) = ui.view.items.iter().position(|item| matches!(&item.action, Action::WatchPractice(arena) if arena["arenaId"] == id)) {
+                        ui.selection.select(Some(index));
+                    }
+                }
+                Update::Activity(message) => ui.activity = message,
+                Update::Notice(message) if !ui.busy => ui.notice = message,
+                Update::Notice(_) => {}
+                Update::Exit(summary) => {
+                    drop(_guard);
+                    worker.await?;
+                    if !summary.is_empty() {
+                        println!("{summary}");
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if worker.is_finished() {
+            break "The terminal worker stopped unexpectedly.";
+        }
+        while event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    ui.key(key, &requests, &cancel)
+                }
+                Event::Paste(text) => {
+                    if let Some(form) = &mut ui.form {
+                        form.type_text(&text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        terminal.draw(|frame| ui.draw(frame, &journal))?;
+        frames.tick().await;
+    };
+    worker.await?;
+    Err(crate::err(summary))
+}
+
+async fn worker(
+    mut app: App,
+    mut rx: mpsc::Receiver<Request>,
+    tx: mpsc::Sender<Update>,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let notice = app
+        .restore_login()
+        .await
+        .unwrap_or_else(|error| error.to_string());
+    if tx
+        .send(Update::View(Box::new(app.view().await), notice))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let mut activity = String::new();
+    let mut previous_match = None;
+    loop {
+        tokio::select! {
+            request = rx.recv() => {
+                let Some(request) = request else { break; };
+                let result = match request {
+                    Request::Select(item) => app.select(item, &mut cancel).await,
+                    Request::CancelForm => {app.cancel_form(); Ok(String::new())}
+                    Request::Refresh => Ok(String::new()),
+                    Request::Perform(Action::Quit, _) => {
+                        let _ = app.perform(Action::Quit, &[], &mut cancel).await;
+                        let _ = tx.send(Update::Exit(app.quit_summary().await)).await;
+                        break;
+                    }
+                    Request::Perform(action, inputs) => app.submit(action, &inputs, &mut cancel).await,
+                };
+                let notice = result.unwrap_or_else(|error| {
+                    app.account_expired(error.as_ref());
+                    error.to_string()
+                });
+                if tx.send(Update::View(Box::new(app.view().await), notice)).await.is_err() { break; }
+            }
+            _ = interval.tick() => {
+                let notice = match app.tick().await {
+                    Ok(notice) => notice,
+                    Err(error) => {
+                        if app.account_expired(error.as_ref()) {
+                            if tx.send(Update::View(Box::new(app.view().await), error.to_string())).await.is_err() { break; }
+                            None
+                        } else { Some(error.to_string()) }
+                    },
+                };
+                if let Some(notice) = notice {
+                    app.journal.log(notice.clone());
+                    if tx.send(Update::Notice(notice)).await.is_err() { break; }
+                }
+                if let Some(id) = app.take_ready_practice() && tx.send(Update::PracticeReady(id)).await.is_err() { break; }
+                let current_match = app.running_match().map(|(id, details)| (id.to_owned(), details));
+                if current_match != previous_match {
+                    if let Some((id, details)) = &current_match
+                        && tx.send(Update::MatchDetails(id.clone(), details.clone())).await.is_err() { break; }
+                    previous_match = current_match;
+                }
+                let current = app.live_summary();
+                if current != activity {
+                    activity = current.clone();
+                    if tx.send(Update::Activity(current)).await.is_err() { break; }
+                }
+            }
+            _ = app.poll_host() => {}
+        }
+    }
+}
+
+impl Ui {
+    fn send(&mut self, request: Request, tx: &mpsc::Sender<Request>, cancel: &watch::Sender<bool>) {
+        let _ = cancel.send(false);
+        if tx.try_send(request).is_ok() {
+            self.busy = true;
+            self.notice.clear();
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        let count = self.view.items.len();
+        let index = self.selection.selected().unwrap_or(0);
+        self.selection
+            .select(count.checked_sub(1).map(|last| index.min(last)));
+    }
+
+    fn key(&mut self, key: KeyEvent, tx: &mpsc::Sender<Request>, cancel: &watch::Sender<bool>) {
+        let ctrl_c =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        if self.busy {
+            if key.code == KeyCode::Esc || ctrl_c {
+                let _ = cancel.send(true);
+                self.notice = "Cancellation requested".into();
+            }
+            return;
+        }
+        if let Some(form) = &mut self.form {
+            match key.code {
+                KeyCode::Tab if matches!(form.item.action, Action::Login(_)) => {
+                    let signup = matches!(form.item.action, Action::Login(false));
+                    let email = form.answers.first().unwrap_or(&form.input);
+                    *form = Form::new(Item::auth(signup, email));
+                }
+                KeyCode::Esc => {
+                    self.form = None;
+                    self.send(Request::CancelForm, tx, cancel);
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    form.input.clear();
+                    form.editing = true;
+                }
+                KeyCode::Char(_) if ctrl_c => {
+                    self.form = None;
+                    self.send(Request::CancelForm, tx, cancel);
+                }
+                KeyCode::Backspace => {
+                    form.input.pop();
+                    form.editing = true;
+                }
+                KeyCode::Enter if form.next() => {
+                    let form = self.form.take().expect("shown form");
+                    self.send(Request::Perform(form.item.action, form.answers), tx, cancel);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    form.type_text(&c.to_string())
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ctrl_c || key.code == KeyCode::Char('q') {
+            self.send(Request::Perform(Action::Quit, vec![]), tx, cancel);
+            return;
+        }
+        if let KeyCode::Char(key @ '1'..='7') = key.code {
+            self.send(
+                Request::Select(Item::open(Page::TABS[key as usize - '1' as usize].clone())),
+                tx,
+                cancel,
+            );
+            return;
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::BackTab => self.send(
+                Request::Select(Item::open(
+                    Page::TABS[(self.view.page.tab() + Page::TABS.len() - 1) % Page::TABS.len()]
+                        .clone(),
+                )),
+                tx,
+                cancel,
+            ),
+            KeyCode::Right | KeyCode::Tab => self.send(
+                Request::Select(Item::open(
+                    Page::TABS[(self.view.page.tab() + 1) % Page::TABS.len()].clone(),
+                )),
+                tx,
+                cancel,
+            ),
+            KeyCode::Up => self.selection.select(Some(
+                self.selection.selected().unwrap_or(0).saturating_sub(1),
+            )),
+            KeyCode::Down => {
+                self.selection
+                    .select(Some(self.selection.selected().unwrap_or(0) + 1));
+                self.clamp_selection();
+            }
+            KeyCode::PageUp => self.log_offset = self.log_offset.saturating_add(10),
+            KeyCode::PageDown => self.log_offset = self.log_offset.saturating_sub(10),
+            KeyCode::Char('r') => self.send(Request::Refresh, tx, cancel),
+            KeyCode::Char('o') => {
+                self.notice = match self.view.watch_url.as_deref().map(open_url) {
+                    Some(Ok(())) => "Opened the watch link".into(),
+                    Some(Err(error)) => format!("Open the displayed URL in your browser. {error}"),
+                    None => "Select a Watch action first".into(),
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(item) = self
+                    .selection
+                    .selected()
+                    .and_then(|index| self.view.items.get(index))
+                    .cloned()
+                {
+                    self.send(Request::Select(item), tx, cancel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame, journal: &Journal) {
+        let form_height = if self.form.is_some() { 5 } else { 0 };
+        let details_height = (self.view.details.len() as u16)
+            .min(7)
+            .min(frame.area().height.saturating_sub(13 + form_height));
+        let [header, tab, details, body, form, activity, watch, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(details_height),
+            Constraint::Min(3),
+            Constraint::Length(form_height),
+            Constraint::Length(2),
+            Constraint::Length(u16::from(self.view.watch_url.is_some()) * 2),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .areas(frame.area());
+        frame.render_widget(
+            Line::from(vec![
+                "Program the Flag  ".into(),
+                clean(&self.view.header).into(),
+            ])
+            .style(Style::new().add_modifier(Modifier::BOLD)),
+            header,
+        );
+        frame.render_widget(
+            Tabs::new(
+                TAB_LABELS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| format!("{} {label}", i + 1)),
+            )
+            .padding("", " ")
+            .select(self.view.page.tab())
+            .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            tab,
+        );
+        frame.render_widget(
+            Paragraph::new(Text::from(
+                self.view
+                    .details
+                    .iter()
+                    .map(|text| Line::from(clean(text)))
+                    .collect::<Vec<_>>(),
+            )),
+            details,
+        );
+        let title = if self.view.page == Page::Logs {
+            "Controls"
+        } else {
+            "Actions"
+        };
+        let menu = List::new(
+            self.view
+                .items
+                .iter()
+                .map(|item| ListItem::new(clean(&item.label))),
+        )
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .highlight_symbol("› ")
+        .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        if self.view.page == Page::Logs {
+            let actions = (self.view.items.len() as u16 + 2)
+                .max(3)
+                .min(body.height / 2);
+            let [controls, logs] =
+                Layout::vertical([Constraint::Length(actions), Constraint::Min(1)]).areas(body);
+            frame.render_stateful_widget(menu, controls, &mut self.selection);
+            let lines = journal.lines();
+            let height = logs.height.saturating_sub(2);
+            let scroll = (lines.len() as u16)
+                .saturating_sub(height)
+                .saturating_sub(self.log_offset);
+            frame.render_widget(
+                Paragraph::new(lines.join("\n")).scroll((scroll, 0)).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Bot output · PgUp/PgDn"),
+                ),
+                logs,
+            );
+        } else {
+            frame.render_stateful_widget(menu, body, &mut self.selection);
+        }
+        if let Some(current) = &self.form {
+            let prompt = if let Some(field) = current.item.fields.get(current.answers.len()) {
+                let answer = if field.secret {
+                    "•".repeat(current.input.chars().count().min(64))
+                } else {
+                    clean(&current.input)
+                };
+                format!(
+                    "{}  ({}/{})\n› {answer}",
+                    field.label,
+                    current.answers.len() + 1,
+                    current.item.fields.len()
+                )
+            } else {
+                "Press Enter to confirm or Esc to cancel.".into()
+            };
+            frame.render_widget(
+                Paragraph::new(prompt).wrap(Wrap { trim: false }).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(clean(&current.item.label))
+                        .border_style(Style::new().fg(Color::Cyan)),
+                ),
+                form,
+            );
+        }
+        let live = match journal
+            .status()
+            .filter(|_| self.activity.contains("Bot running"))
+        {
+            Some(status) => self
+                .activity
+                .replace("Bot running", &format!("Bot {status}")),
+            None => self.activity.clone(),
+        };
+        let notice = if self.busy && self.notice.is_empty() {
+            "Working… · Esc cancels bot builds"
+        } else {
+            &self.notice
+        };
+        frame.render_widget(
+            Paragraph::new(format!("{}\n{}", clean(&live), clean(notice))),
+            activity,
+        );
+        if let Some(url) = &self.view.watch_url {
+            frame.render_widget(
+                Paragraph::new(format!("Watch [o]  {}", clean(url))).wrap(Wrap { trim: true }),
+                watch,
+            );
+        }
+        let hints = if let Some(Form {
+            item:
+                Item {
+                    action: Action::Login(signup),
+                    ..
+                },
+            ..
+        }) = &self.form
+        {
+            if *signup {
+                "Enter Next  ·  Tab Login  ·  Esc Cancel"
+            } else {
+                "Enter Next  ·  Tab Create a beta account  ·  Esc Cancel"
+            }
+        } else if self.form.is_some() {
+            "Enter Next  ·  Ctrl+U Clear  ·  Esc Cancel"
+        } else {
+            "←/→ Tabs  ·  ↑/↓ Move  ·  Enter Select  ·  r Refresh  ·  q Quit"
+        };
+        frame.render_widget(
+            Line::from(hints).style(Style::new().fg(Color::Gray)),
+            footer,
+        );
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(8192)
+        .collect()
+}
+
+pub(super) fn open_url(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let (binary, args) = ("open", vec![url]);
+    #[cfg(windows)]
+    let (binary, args) = ("rundll32.exe", vec!["url.dll,FileProtocolHandler", url]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (binary, args) = ("xdg-open", vec![url]);
+    let mut process = std::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = process.wait();
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tab_shortcuts_and_arrow_wraparound() {
+        let (tx, mut requests) = mpsc::channel(1);
+        let (cancel, _) = watch::channel(false);
+        let mut ui = Ui {
+            view: View {
+                prompt: None,
+                page: Page::Main,
+                header: String::new(),
+                details: vec![],
+                items: vec![],
+                watch_url: None,
+            },
+            selection: ListState::default(),
+            form: None,
+            busy: false,
+            notice: String::new(),
+            activity: String::new(),
+            log_offset: 0,
+        };
+        let mut check = |from: Page, key, expected: Page| {
+            ui.view.page = from;
+            ui.busy = false;
+            ui.key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &cancel);
+            assert!(
+                matches!(requests.try_recv(), Ok(Request::Select(Item {action: Action::Open(page), ..})) if page == expected)
+            );
+        };
+        for (key, page) in ('1'..='7').zip(Page::TABS) {
+            check(Page::Main, KeyCode::Char(key), page);
+        }
+        check(Page::Main, KeyCode::Left, Page::Logs);
+        check(Page::Logs, KeyCode::Right, Page::Main);
+        check(
+            Page::Tournament("event".into()),
+            KeyCode::Tab,
+            Page::Profiles,
+        );
+    }
+}

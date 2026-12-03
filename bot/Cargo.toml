@@ -1,0 +1,13 @@
+[package]
+name = "ptf-bot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ptf-bot"
+path = "main.rs"
+
+[dependencies]
+program-the-flag-sdk = { path = "../sdk/rust" }
+tokio.workspace = true

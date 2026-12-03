@@ -1,0 +1,178 @@
+//! Noninteractive player commands use the same profile and event grants as the TUI.
+use crate::{Result, bot::Connection, err, profile};
+use program_the_flag_sdk::player::{PlayerClient, PlayerError};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+#[derive(clap::Args)]
+pub(crate) struct Enter {
+    /// Tournament ID from the invitation page.
+    id: String,
+    #[arg(long)]
+    team: Option<String>,
+    /// Store the reusable grant in an owner-only file instead of the OS keyring.
+    #[arg(long)]
+    credential_file: Option<PathBuf>,
+    /// Revoke the previous team key and issue a new one.
+    #[arg(long, conflicts_with = "supplied")]
+    replace: bool,
+    /// Use the team key in PTF_CREDENTIAL.
+    #[arg(long)]
+    supplied: bool,
+}
+
+pub(crate) async fn account() -> Result<(PlayerClient, String, String)> {
+    let settings = profile::Settings::load()?;
+    let profile = settings.current();
+    let api =
+        PlayerClient::new(&env::var("PTF_SERVER_URL").unwrap_or_else(|_| profile.server.clone()))?;
+    let email = env::var("PTF_EMAIL").unwrap_or_else(|_| profile.email.clone());
+    if let Ok(password) = env::var("PTF_PASSWORD") {
+        api.login(&email, &password).await?;
+    } else {
+        let session = profile::entry(&api.origin(), &email, "account")?
+            .get_password()
+            .map_err(|_| err("Sign in using the player menu or set PTF_EMAIL and PTF_PASSWORD."))?;
+        api.import_session(Some(&session))?;
+    }
+    Ok((api, email, profile.team.clone()))
+}
+
+fn read_file(path: &Path) -> Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(err(
+                "Restrict the credential file to its owner (chmod 600).",
+            ));
+        }
+    }
+    use std::io::Read;
+    let mut s = String::new();
+    file.take(16384).read_to_string(&mut s)?;
+    Ok(Some(s))
+}
+
+impl Enter {
+    pub(crate) async fn connection(self) -> Result<Connection> {
+        let (api, email, default_team) = account().await?;
+        let event_grant = match env::var("PTF_EVENT_PASSWORD") {
+            Ok(p) => Some(
+                api.unlock_tournament(&self.id, &p).await?["grant"]
+                    .as_str()
+                    .ok_or("Missing event grant")?
+                    .to_owned(),
+            ),
+            Err(_) => None,
+        };
+        let detail = api.tournament(&self.id, event_grant.as_deref()).await?;
+        let team = if detail["myTeam"].is_null() {
+            api.enter_event_with_grant(
+                &self.id,
+                self.team.as_deref().unwrap_or(&default_team),
+                event_grant.as_deref(),
+            )
+            .await?["myTeam"]
+                .clone()
+        } else {
+            detail["myTeam"].clone()
+        };
+        let id = team["id"].as_str().ok_or("Missing team id")?;
+        let target = format!("/ws/v2/tournaments/{}/controller", self.id);
+        let kind = format!("event:{}", self.id);
+        let key = || profile::entry(&api.origin(), &email, &kind);
+        let grant = if self.supplied {
+            json!({"credential":crate::bot::env_required("PTF_CREDENTIAL")?})
+        } else {
+            let file = self.credential_file.as_deref();
+            #[cfg(not(unix))]
+            if file.is_some() {
+                return Err(err("Use the OS keyring or --supplied on this platform."));
+            }
+            let saved = match file {
+                Some(path) => read_file(path)?,
+                None => match key()?.get_password() {
+                    Ok(v) => Some(v),
+                    Err(keyring::Error::NoEntry) => None,
+                    Err(_) => {
+                        return Err(err(
+                            "Keyring unavailable. Select --credential-file or --supplied.",
+                        ));
+                    }
+                },
+            };
+            let existing = saved
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?;
+            if let Some(g) = &existing
+                && (g["teamId"] != id
+                    || g["controllerWebsocketPath"] != target
+                    || (file.is_some() && g["origin"] != api.origin()))
+            {
+                return Err(err(
+                    "Saved credential belongs to a different team, tournament or server.",
+                ));
+            }
+            if let Some(g) = existing.filter(|_| !self.replace) {
+                g
+            } else {
+                // Check the destination before consuming a single-issue grant.
+                let pending = file
+                    .map(|path| {
+                        let parent = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or(Path::new("."));
+                        tempfile::NamedTempFile::new_in(parent)
+                    })
+                    .transpose()?;
+                let mut g = match api.tournament_credential(&self.id, self.replace).await {
+                    Err(PlayerError::Api { code, .. }) if code == "credential_already_issued" => {
+                        return Err(err(
+                            "A key already exists. Supply the saved key with PTF_CREDENTIAL and --supplied, or use --replace to revoke it.",
+                        ));
+                    }
+                    result => result?,
+                };
+                g["origin"] = json!(api.origin());
+                let secret = Zeroizing::new(serde_json::to_string(&g)?);
+                if let (Some(path), Some(mut tmp)) = (file, pending) {
+                    tmp.write_all(secret.as_bytes())?;
+                    tmp.as_file().sync_all()?;
+                    if saved.is_some() {
+                        tmp.persist(path)?;
+                    } else {
+                        tmp.persist_noclobber(path)?;
+                    }
+                } else {
+                    key()?.set_password(&secret)?;
+                }
+                g
+            }
+        };
+        Ok(Connection {
+            url: api.websocket_url(&target)?,
+            credential: Zeroizing::new(
+                grant["credential"]
+                    .as_str()
+                    .ok_or("Missing team credential")?
+                    .into(),
+            ),
+            team_id: id.into(),
+            role: "tournament",
+            team_name: team["name"].as_str().unwrap_or(&default_team).into(),
+        })
+    }
+}

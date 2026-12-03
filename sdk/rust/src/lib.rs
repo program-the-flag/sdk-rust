@@ -25,6 +25,7 @@
 mod connection_metrics;
 pub mod local_practice;
 pub mod player;
+pub mod runner;
 mod state;
 
 /// Configuration, typed messages, snapshots, movement inputs and wire limits.

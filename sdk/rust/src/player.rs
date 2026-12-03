@@ -67,6 +67,41 @@ impl PlayerClient {
     pub fn on_capacity_retry(&mut self, listener: impl Fn(Duration) + Send + Sync + 'static) {
         self.capacity_retry = Some(Box::new(listener));
     }
+    /// Canonical origin used for credentials and for resolving API-provided paths.
+    pub fn origin(&self) -> String {
+        self.origin.origin().ascii_serialization()
+    }
+
+    /// The opaque account session. Treat this value like a password.
+    pub fn export_session(&self) -> Option<String> {
+        self.cookie
+            .lock()
+            .expect("session lock")
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("__Host-ptf-session="))
+            .map(str::to_owned)
+    }
+
+    /// Import a session from storage scoped to this origin. Check its identity with
+    /// `account` before using it. Passing None clears the local session.
+    pub fn import_session(&self, token: Option<&str>) -> Result<()> {
+        let cookie = token
+            .map(|token| {
+                if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(PlayerError::Invalid("Invalid account session".into()));
+                }
+                let mut cookie =
+                    header::HeaderValue::from_str(&format!("__Host-ptf-session={token}"))
+                        .expect("validated session");
+                cookie.set_sensitive(true);
+                Ok(cookie)
+            })
+            .transpose()?;
+        *self.cookie.lock().expect("session lock") = cookie;
+        Ok(())
+    }
+
     fn url(&self, path: &str) -> Result<Url> {
         let url = self
             .origin
@@ -80,7 +115,8 @@ impl PlayerClient {
         }
         Ok(url)
     }
-    fn ws(&self, path: &str) -> Result<String> {
+    /// Resolve a server-provided controller path without crossing origins.
+    pub fn websocket_url(&self, path: &str) -> Result<String> {
         let mut url = self.url(path)?;
         url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
             .map_err(|_| PlayerError::Invalid("Invalid socket URL".into()))?;
@@ -182,7 +218,7 @@ impl PlayerClient {
     /// Connect it before sending host commands.
     pub fn host(&self, arena: &Value) -> Result<Client> {
         Ok(Client::host(
-            self.ws(field(arena, "hostWebsocketPath")?)?,
+            self.websocket_url(field(arena, "hostWebsocketPath")?)?,
             self.headers(),
         ))
     }
@@ -190,7 +226,7 @@ impl PlayerClient {
     /// controllerWebsocketPath, teamId and credential.
     pub fn controller(&self, grant: &Value) -> Result<Client> {
         Ok(Client::controller(
-            self.ws(field(grant, "controllerWebsocketPath")?)?,
+            self.websocket_url(field(grant, "controllerWebsocketPath")?)?,
             field(grant, "teamId")?,
             field(grant, "credential")?,
         ))
@@ -199,7 +235,7 @@ impl PlayerClient {
     /// teamId and credential.
     pub fn match_controller(&self, arena: &Value, grant: &Value) -> Result<Client> {
         Ok(Client::controller(
-            self.ws(field(arena, "controllerWebsocketPath")?)?,
+            self.websocket_url(field(arena, "controllerWebsocketPath")?)?,
             field(grant, "teamId")?,
             field(grant, "credential")?,
         ))
@@ -212,7 +248,7 @@ impl PlayerClient {
             None => field(arena, "controllerCredential")?,
         };
         Ok(Client::practice(
-            self.ws(field(arena, "controllerWebsocketPath")?)?,
+            self.websocket_url(field(arena, "controllerWebsocketPath")?)?,
             credential,
         ))
     }
@@ -412,6 +448,17 @@ impl PlayerClient {
         )
         .await
     }
+    /// Read authoritative counters for the current hosted Practice run.
+    pub async fn practice_summary(&self, id: &str) -> Result<Value> {
+        self.request(
+            Method::GET,
+            format!("practice-arenas/{}/summary", seg(id)?),
+            None,
+            &[],
+        )
+        .await
+    }
+
     /// Close the practice arena identified by arenaId and release the owner's slot. Success has an
     /// empty response body.
     pub async fn end_practice(&self, id: &str) -> Result<Value> {
@@ -705,8 +752,15 @@ impl PlayerClient {
 #[derive(Default)]
 pub struct LobbySetup {
     sequence: Option<u64>,
+    ready_sequence: Option<u64>,
+    ready: bool,
 }
 impl LobbySetup {
+    /// True after the server acknowledges readiness for this lobby.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
     /// Feed each event from the same session into this helper. It sends setup for the first lobby
     /// roster, readies the team on its matching ACK and returns a matching rejection as an error.
     pub async fn apply(
@@ -718,16 +772,21 @@ impl LobbySetup {
         use crate::protocol::{MatchPhase, ServerMessage};
         match &event.message {
             ServerMessage::StateSnapshot(state) if state.phase != MatchPhase::Lobby => {
-                self.sequence = None
+                *self = Self::default();
             }
             ServerMessage::StateSnapshot(state) if self.sequence.is_none() => {
                 self.sequence = Some(session.configure_team(build(state)).await?);
             }
             ServerMessage::Ack(ack) if self.sequence == Some(ack.acknowledged_sequence) => {
-                session.set_team_ready(true).await?;
+                self.ready_sequence = Some(session.set_team_ready(true).await?);
+            }
+            ServerMessage::Ack(ack) if self.ready_sequence == Some(ack.acknowledged_sequence) => {
+                self.ready = true;
             }
             ServerMessage::Error(error)
-                if self.sequence.is_some() && self.sequence == error.related_sequence =>
+                if error.related_sequence.is_some()
+                    && (self.sequence == error.related_sequence
+                        || self.ready_sequence == error.related_sequence) =>
             {
                 return Err(crate::Error::Rejected(error.clone()));
             }
@@ -749,4 +808,21 @@ fn seg(value: &str) -> Result<String> {
         percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_session_cannot_replace_a_valid_import() {
+        let player = PlayerClient::new("https://example.test/").unwrap();
+        let token = "a".repeat(64);
+        player.import_session(Some(&token)).unwrap();
+        assert!(player.import_session(Some("token\r\n")).is_err());
+        assert_eq!(player.export_session(), Some(token));
+        assert!(player.websocket_url("https://different.test/ws").is_err());
+        player.import_session(None).unwrap();
+        assert!(player.export_session().is_none());
+    }
 }

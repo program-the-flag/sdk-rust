@@ -664,12 +664,40 @@ pub enum ServerMessage {
     GameEvent(GameEvent),
     /// An optional score countdown begins, changes or clears.
     ScoreBreak(ScoreBreakPayload),
+    /// Terminal result for a spectator that negotiated matchResult=1.
+    MatchResult(MatchResultPayload),
     /// Identifies the accepted command and, for inputs, the earliest eligible simulation tick.
     Ack(AckPayload),
     /// Server rejection including a machine-readable reason.
     Error(ErrorPayload),
     /// Echo of a previously sent ping nonce.
     Pong(PongPayload),
+}
+
+/// Final outcome of a completed match, including bracket tiebreak decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchResultPayload {
+    /// Winning team ID, or null for a draw.
+    pub winner: Option<TeamId>,
+    /// Final team identities and scores in field order.
+    pub teams: Vec<FinalTeamScore>,
+    /// Return destination for a tournament fixture.
+    pub tournament: Option<TournamentFixtureLink>,
+}
+
+/// Display identity and final points for one participating team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FinalTeamScore {
+    /// Team identifier from the match configuration.
+    pub id: TeamId,
+    /// Display name at the end of the match.
+    pub name: String,
+    /// Configured team color.
+    pub color: String,
+    /// Points recorded when the match finished.
+    pub score: u32,
 }
 
 /// Incoming versioned envelope carrying a server message.

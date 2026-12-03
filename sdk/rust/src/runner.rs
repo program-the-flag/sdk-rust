@@ -1,0 +1,141 @@
+//! Standard controller runner for a local bot selected in the Program the Flag CLI.
+use crate::{
+    Client, Error,
+    player::LobbySetup,
+    protocol::{
+        ConfigureTeamPayload, MatchConfig, MatchPhase, ServerMessage, StateSnapshot, UnitInput,
+    },
+};
+use std::{env, error::Error as StdError, time::Duration};
+
+/// Team assigned to the controller.
+pub struct Context {
+    /// Resolved configuration for this fixture, including mirrored terrain.
+    pub config: Option<MatchConfig>,
+    /// Assigned team identifier.
+    pub team_id: String,
+    /// Requested display name.
+    pub team_name: String,
+}
+
+/// Player-defined lobby setup and movement.
+pub trait Strategy {
+    /// Configure the team in the lobby.
+    fn setup(&mut self, _state: &StateSnapshot, context: &Context) -> ConfigureTeamPayload {
+        ConfigureTeamPayload {
+            name: Some(context.team_name.clone()),
+            units: vec![],
+        }
+    }
+
+    /// Return inputs for this snapshot.
+    fn inputs(&mut self, state: &StateSnapshot, context: &Context) -> Vec<UnitInput>;
+}
+
+fn status(event: &str) {
+    println!("PTF_STATUS {{\"version\":1,\"event\":\"{event}\"}}");
+}
+
+/// Connect and run the strategy with the launcher environment.
+pub async fn run(mut strategy: impl Strategy) -> Result<(), Box<dyn StdError>> {
+    let result = play(&mut strategy).await;
+    if result.is_err() {
+        status("error");
+    }
+    result
+}
+
+async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
+    let url = env::var("PTF_URL")?;
+    let credential = env::var("PTF_CREDENTIAL")?;
+    let tournament =
+        env::var("PTF_ROLE").as_deref() == Ok("tournament") || url.contains("/ws/v2/tournaments/");
+    let client = if env::var("PTF_ROLE").as_deref() == Ok("practice") {
+        Client::practice(url, credential)
+    } else {
+        Client::controller(url, env::var("PTF_TEAM_ID")?, credential)
+    };
+    let mut context = Context {
+        config: None,
+        team_id: client.team_id().into(),
+        team_name: env::var("PTF_TEAM_NAME").unwrap_or_else(|_| "Player".into()),
+    };
+    let mut retry = 0;
+    loop {
+        let mut session = match client.connect().await {
+            Ok(session) => session,
+            Err(Error::Handshake(410)) if tournament => {
+                status("complete");
+                return Ok(());
+            }
+            Err(Error::Handshake(409 | 503)) if tournament => {
+                status("waiting");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(Error::Transport(_)) if retry > 0 && retry < 5 => {
+                retry += 1;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        context.config = None;
+        status("connected");
+        let mut lobby = LobbySetup::default();
+        let mut interval = 1;
+        let mut last_tick = None;
+        loop {
+            let event = match session.next_event().await {
+                Ok(Some(event)) => event,
+                Ok(None) | Err(Error::Transport(_)) => break,
+                Err(error) => return Err(error.into()),
+            };
+            let was_ready = lobby.is_ready();
+            lobby
+                .apply(&mut session, &event, &mut |state| {
+                    strategy.setup(state, &context)
+                })
+                .await?;
+            if !was_ready && lobby.is_ready() {
+                status("ready");
+            }
+            match event.message {
+                ServerMessage::MatchConfig(config) => {
+                    interval = u64::from(
+                        config
+                            .tick_rate_hz
+                            .div_ceil(config.max_input_rate_hz.max(1)),
+                    );
+                    context.config = Some(config);
+                }
+                ServerMessage::StateSnapshot(state) if state.phase != MatchPhase::Running => {
+                    last_tick = None;
+                }
+                ServerMessage::StateSnapshot(state)
+                    if last_tick
+                        .is_none_or(|tick| event.tick < tick || event.tick - tick >= interval) =>
+                {
+                    let inputs = strategy.inputs(&state, &context);
+                    if !inputs.is_empty() {
+                        session.send_inputs(inputs).await?;
+                    }
+                    last_tick = Some(event.tick);
+                }
+                // A running-state input may reach the server after a reset.
+                ServerMessage::Error(error)
+                    if error.recoverable && error.code == "invalid_phase" => {}
+                ServerMessage::Error(error) if error.code != "rate_limited" => {
+                    return Err(Error::Rejected(error).into());
+                }
+                _ => {}
+            }
+        }
+        status("disconnected");
+        retry += 1;
+        if !tournament && retry >= 5 {
+            return Err("Controller disconnected repeatedly".into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}

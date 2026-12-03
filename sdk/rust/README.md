@@ -1,5 +1,11 @@
 # Program the Flag Rust SDK
 
+Edit `bot/controller.rs` in the standalone checkout and run `cargo run --bin ptf` to open the player TUI with your bot selected. Choose **Play against CPU** for a default match with a live score and clock, or **Practice with this bot** for solo drills. Sign in or create a beta account, then press Enter on **Watch in browser**. In Practice, change the turn input in `bot/controller.rs` from zero to `0.75` and choose **Rebuild and restart my bot**.
+
+For an official tournament, run `cargo run --locked --bin ptf -- enter TOURNAMENT_ID` from this checkout. The command builds your edited starter, registers or resumes your team, and waits for fixtures. For headless sign-in or a team key already issued by the website, see the [tournament launch instructions](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal).
+
+Your starter receives each fixture's resolved terrain and roster through `context.config.as_ref()`. Use the current unit radius for wall clearance when planning a route. [Read the fixture map](BOT_CONTRACT.md#read-the-fixture-map).
+
 [Browse the Rust API reference](API.md). It covers account operations, JSON requests, sessions and protocol types. For searchable methods, fields and enum variants, run `cargo doc --workspace --no-deps --locked` in the standalone checkout and open `target/doc/program_the_flag_sdk/index.html`.
 
 ## Play from this SDK
@@ -19,6 +25,9 @@ Join accepts the full ID or the unique eight-character ID in Games and obtains a
 The website has walkthroughs for [Practice](https://programtheflag.dev/how-to-play.html#practice), [hosting](https://programtheflag.dev/how-to-play.html#host), and [joining](https://programtheflag.dev/how-to-play.html#connect). For a local game, open those paths on your local origin.
 
 The demo moves the first unit on your team in a circle on open grass. It sends steady forward and turn inputs, and waits while that unit is jailed.
+
+To build a strategy for the shared `ptf` CLI, use `runner::run(strategy).await`.
+See `BOT_CONTRACT.md` in the export for the launch contract.
 
 For tournaments, register your team in the bracket or through the SDK. To connect manually, use the URL, team ID, and key issued for your team. The controller example reconnects with those values across fixtures. For automatic fixture following with `run_tournament`, see the player guide in `PLAYER_GUIDE.md`.
 
