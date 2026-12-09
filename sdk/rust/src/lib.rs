@@ -192,15 +192,18 @@ impl Client {
             .as_ref()
             .map_or("/", |path| path.as_str());
         let separator = if path.contains('?') { '&' } else { '?' };
-        if self.join.role == SessionRole::Controller {
-            uri.path_and_query = Some(
-                format!("{path}{separator}connectionMetrics=1")
-                    .parse()
-                    .map_err(Error::transport)?,
-            );
-            *request.uri_mut() = tokio_tungstenite::tungstenite::http::Uri::from_parts(uri)
-                .map_err(Error::transport)?;
-        }
+        let metrics_query = if self.join.role == SessionRole::Controller {
+            "&connectionMetrics=1"
+        } else {
+            ""
+        };
+        uri.path_and_query = Some(
+            format!("{path}{separator}diagonalJails=1{metrics_query}")
+                .parse()
+                .map_err(Error::transport)?,
+        );
+        *request.uri_mut() =
+            tokio_tungstenite::tungstenite::http::Uri::from_parts(uri).map_err(Error::transport)?;
         let headers = request.headers_mut();
         headers.extend(options.headers);
         headers.extend(self.headers.clone());

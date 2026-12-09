@@ -198,6 +198,9 @@ pub struct MapDefinition {
     /// Mirror terrain from the home half. When false, terrain uses whole-field coordinates.
     #[serde(default = "default_mirror_terrain", skip_serializing_if = "is_true")]
     pub mirror_terrain: bool,
+    /// Rotate the opposing jail about the field center independently of the rest of the layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagonal_jails: bool,
     /// Defender exclusion radius around each flag, in field units.
     pub flag_zone_radius: f32,
     /// Jail and flag layout on the authored half of the map.
@@ -353,6 +356,20 @@ impl MapDefinition {
                 y: self.field.height - rect.y - rect.height,
                 ..rect
             },
+        }
+    }
+
+    /// Return the opposing team's jail.
+    pub fn away_jail(&self) -> Rect {
+        let jail = self.home.jail;
+        if self.diagonal_jails {
+            Rect {
+                x: self.field.width - (jail.x + jail.width),
+                y: self.field.height - (jail.y + jail.height),
+                ..jail
+            }
+        } else {
+            self.reflect_rect(jail)
         }
     }
 }
