@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Wire envelope version supported by this SDK.
+/// Protocol revision recorded in replay headers.
 pub const PROTOCOL_VERSION: u16 = 2;
 /// Simulation milliseconds before stale unit inputs become neutral.
 pub const INPUT_GRACE_MILLIS: u64 = 250;
@@ -185,7 +185,7 @@ pub struct FieldConfig {
     pub height: f32,
 }
 
-/// Versioned, symmetric field layout used to construct both teams' territories.
+/// Versioned field layout used to construct both teams' territories.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MapDefinition {
@@ -193,14 +193,25 @@ pub struct MapDefinition {
     pub version: u16,
     /// Playable rectangular field dimensions in world units.
     pub field: FieldConfig,
-    /// Axis across which the home layout is mirrored to build the opposing side.
+    /// Axis across which the home bases and mirrored terrain are reflected.
     pub symmetry_axis: SymmetryAxis,
+    /// Mirror terrain from the home half. When false, terrain uses whole-field coordinates.
+    #[serde(default = "default_mirror_terrain", skip_serializing_if = "is_true")]
+    pub mirror_terrain: bool,
     /// Defender exclusion radius around each flag, in field units.
     pub flag_zone_radius: f32,
     /// Jail and flag layout on the authored half of the map.
     pub home: MapHome,
     /// Authored terrain features used to build this map.
     pub terrain: Vec<MapTerrainFeature>,
+}
+
+const fn default_mirror_terrain() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Mirror axis used to reflect the authored home layout.
@@ -583,12 +594,10 @@ pub enum SessionRole {
     Practice,
 }
 
-/// Versioned message wrapper carrying a sequence, tick and type-specific body.
+/// Message wrapper carrying a sequence, tick and type-specific body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Envelope<T> {
-    /// Version of the message envelope, currently 2.
-    pub protocol_version: u16,
     /// Sender's per-connection sequence number.
     #[serde(deserialize_with = "deserialize_wire_integer")]
     pub sequence: u64,
@@ -647,7 +656,7 @@ pub struct ConnectionSamples {
     pub state_gap_ms: Vec<u16>,
 }
 
-/// Outgoing versioned envelope carrying a client command.
+/// Outgoing envelope carrying a client command.
 pub type ClientEnvelope = Envelope<ClientMessage>;
 
 /// Server reply or notification delivered to a connection.
@@ -700,7 +709,7 @@ pub struct FinalTeamScore {
     pub score: u32,
 }
 
-/// Incoming versioned envelope carrying a server message.
+/// Incoming envelope carrying a server message.
 pub type ServerEnvelope = Envelope<ServerMessage>;
 
 /// Empty JSON object for commands without arguments.
@@ -760,7 +769,7 @@ pub struct TeamSetup {
     pub ready: Option<bool>,
 }
 
-/// Optional name and starting position override for one unit in the actual roster.
+/// Optional name, starting position and heading overrides for one unit in the actual roster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnitSetup {
@@ -773,6 +782,9 @@ pub struct UnitSetup {
     /// placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starting_position: Option<Vec2>,
+    /// Optional spawn heading in radians, clockwise from the positive X axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_rotation: Option<f32>,
 }
 
 /// Controller request to set its lobby ready flag.
@@ -865,6 +877,9 @@ pub struct WelcomePayload {
 pub struct TournamentFixtureLink {
     /// Display title of the tournament.
     pub title: String,
+    /// Name of the stage in the tournament bracket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_name: Option<String>,
     /// Browser path to this fixture's tournament bracket.
     pub bracket_path: String,
 }

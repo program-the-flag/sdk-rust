@@ -32,6 +32,9 @@ pub(crate) async fn account() -> Result<(PlayerClient, String, String)> {
     let api =
         PlayerClient::new(&env::var("PTF_SERVER_URL").unwrap_or_else(|_| profile.server.clone()))?;
     let email = env::var("PTF_EMAIL").unwrap_or_else(|_| profile.email.clone());
+    if api.account().await?["signedIn"] == true {
+        return Ok((api, email, profile.team.clone()));
+    }
     if let Ok(password) = env::var("PTF_PASSWORD") {
         api.login(&email, &password).await?;
     } else {

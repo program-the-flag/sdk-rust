@@ -46,11 +46,16 @@ pub async fn run(mut strategy: impl Strategy) -> Result<(), Box<dyn StdError>> {
 }
 
 async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
-    let url = env::var("PTF_URL")?;
-    let credential = env::var("PTF_CREDENTIAL")?;
-    let tournament =
-        env::var("PTF_ROLE").as_deref() == Ok("tournament") || url.contains("/ws/v2/tournaments/");
-    let client = if env::var("PTF_ROLE").as_deref() == Ok("practice") {
+    let invite = env::var("PTF_LOCAL_INVITE").ok();
+    let (url, credential) = if invite.is_some() {
+        (String::new(), String::new())
+    } else {
+        (env::var("PTF_URL")?, env::var("PTF_CREDENTIAL")?)
+    };
+    let tournament = invite.is_none()
+        && (env::var("PTF_ROLE").as_deref() == Ok("tournament")
+            || url.contains("/ws/v2/tournaments/"));
+    let client = if invite.is_none() && env::var("PTF_ROLE").as_deref() == Ok("practice") {
         Client::practice(url, credential)
     } else {
         Client::controller(url, env::var("PTF_TEAM_ID")?, credential)
@@ -62,7 +67,17 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
     };
     let mut retry = 0;
     loop {
-        let mut session = match client.connect().await {
+        let connection = if let Some(code) = &invite {
+            let origin = env::var("PTF_LOCAL_ORIGIN")
+                .unwrap_or_else(|_| "https://programtheflag.dev".into());
+            crate::local_practice::Listener::invited(&origin, code)
+                .await?
+                .accept(&client)
+                .await
+        } else {
+            client.connect().await
+        };
+        let mut session = match connection {
             Ok(session) => session,
             Err(Error::Handshake(410)) if tournament => {
                 status("complete");
@@ -132,6 +147,9 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
             }
         }
         status("disconnected");
+        if invite.is_some() {
+            return Ok(());
+        }
         retry += 1;
         if !tournament && retry >= 5 {
             return Err("Controller disconnected repeatedly".into());

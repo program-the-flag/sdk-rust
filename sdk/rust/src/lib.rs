@@ -13,7 +13,6 @@
 //! # async fn example(api: &PlayerClient) -> Result<(), PlayerError> {
 //! let arena = api.create_match(&serde_json::json!({
 //!     "access": { "visibility": "public" },
-//!     "playerJoining": true,
 //!     "config": api.match_defaults().await?
 //! })).await?;
 //! let host = api.host(&arena)?.connect().await?;
@@ -193,18 +192,15 @@ impl Client {
             .as_ref()
             .map_or("/", |path| path.as_str());
         let separator = if path.contains('?') { '&' } else { '?' };
-        let metrics_query = if self.join.role == SessionRole::Controller {
-            "&connectionMetrics=1"
-        } else {
-            ""
-        };
-        uri.path_and_query = Some(
-            format!("{path}{separator}stateFrameVersion=2{metrics_query}")
-                .parse()
-                .map_err(Error::transport)?,
-        );
-        *request.uri_mut() =
-            tokio_tungstenite::tungstenite::http::Uri::from_parts(uri).map_err(Error::transport)?;
+        if self.join.role == SessionRole::Controller {
+            uri.path_and_query = Some(
+                format!("{path}{separator}connectionMetrics=1")
+                    .parse()
+                    .map_err(Error::transport)?,
+            );
+            *request.uri_mut() = tokio_tungstenite::tungstenite::http::Uri::from_parts(uri)
+                .map_err(Error::transport)?;
+        }
         let headers = request.headers_mut();
         headers.extend(options.headers);
         headers.extend(self.headers.clone());
@@ -227,7 +223,7 @@ impl Client {
         if options.score_breaks {
             request.headers_mut().insert(
                 SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static("ptf-score-break-v2, ptf-score-break"),
+                HeaderValue::from_static("ptf-score-break-v2"),
             );
         }
         let config = WebSocketConfig::default()
@@ -253,6 +249,7 @@ impl Client {
     ) -> Result<Session, Error> {
         let mut session = Session {
             socket: Some(socket),
+            team_id: self.team_id().to_owned(),
             sequence: 0,
             tick: 0,
             decoder: Decoder::default(),
@@ -307,6 +304,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// One welcomed WebSocket. Command methods return the sent sequence number. Read events to
 /// receive acknowledgments, pong replies or server rejections.
 pub struct Session {
+    team_id: String,
     socket: Option<Socket>,
     sequence: u64,
     tick: u64,
@@ -487,7 +485,6 @@ impl Session {
         }
         let is_input = matches!(message, ClientMessage::UnitInputs(_));
         let text = serde_json::to_string(&ClientEnvelope {
-            protocol_version: PROTOCOL_VERSION,
             sequence,
             tick: self.tick,
             message,
@@ -524,8 +521,8 @@ impl Session {
             .await
     }
 
-    /// Set your team's lobby display name and unit names or starting positions. Omitted fields keep
-    /// their current values. During a round-ending countdown only starting-position changes are
+    /// Set your team's lobby display name and unit names, starting positions and headings. Omitted fields keep
+    /// their current values. During a round-ending countdown only formation changes are
     /// allowed.
     /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].
     pub async fn configure_team(&mut self, setup: ConfigureTeamPayload) -> Result<u64, Error> {
@@ -561,8 +558,8 @@ impl Session {
 
 fn parse_envelope(text: &str) -> Result<ServerEnvelope, Error> {
     let envelope: ServerEnvelope = serde_json::from_str(text).map_err(Error::protocol)?;
-    if envelope.protocol_version != PROTOCOL_VERSION || envelope.sequence == 0 {
-        return Err(Error::protocol("invalid envelope version or sequence"));
+    if envelope.sequence == 0 {
+        return Err(Error::protocol("invalid envelope sequence"));
     }
     match &envelope.message {
         ServerMessage::MatchConfig(config)

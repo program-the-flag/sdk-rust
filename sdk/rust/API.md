@@ -11,7 +11,6 @@ With a signed-in account client named `api`, the following creates a match with 
 ```rust
 let setup = serde_json::json!({
     "access": {"visibility": "public"},
-    "playerJoining": true,
     "config": api.match_defaults().await?
 });
 let arena = api.create_match(&setup).await?;
@@ -19,7 +18,7 @@ let match_id = arena["matchId"].as_str().expect("created match ID");
 let host = api.host(&arena)?;
 ```
 
-The response includes `matchId`, `hostWebsocketPath`, `controllerWebsocketPath`, `watchPath` and `controllerCredentials`. Each issued team key contains `teamId` and `credential`, and may include `credentialVersion`. Pass the whole response to the host factory and connect it before sending commands. When play finishes, close the socket and end the match using its ID to release the hosting slot. A bot joining through player reservations uses the grant returned by the join operation.
+The response includes `matchId`, `hostWebsocketPath`, `controllerWebsocketPath` and `watchPath`. Connect the host socket before sending commands. A player claims a team to receive its controller grant. End the match by ID when play finishes.
 
 ### JSON shapes used by the account client
 
@@ -27,12 +26,12 @@ Keys are case-sensitive. Keep identifiers and credentials as strings. The follow
 
 | Object | Fields used by a player |
 | --- | --- |
-| Match setup | Required `access` is `{"visibility":"public"}` or `{"visibility":"private","password":"private-game-password"}`. Set `playerJoining` to enable reservations. For overrides, use `settings` for top-level match settings and `map` for a map definition. |
+| Match setup | Required `access` is `{"visibility":"public"}` or `{"visibility":"private","password":"private-game-password"}`. For overrides, use `settings` for top-level match settings and `map` for a map definition. |
 | Match configuration | Includes `field: {width, height}`, simulation and broadcast rates (`tickRateHz`, `updateRateHz`), `maxInputRateHz`, `teams`, `roster`, `terrain`, `flagsPerTeam`, `jailLockSeconds` and `seed`. Each team has an `id`, `territory`, `jail` and flag bases. Read the current defaults before changing any values. |
 | Field and terrain | Authored maps allow up to 9,000 units on each axis. The server generates terrain effects from the map's surface kinds. A manually configured field allows up to 10,000 units on each axis. Supply an `effect` for every non-wall terrain patch in a full configuration and omit it for walls. |
 | Match listing | Select `gameId` from the listing and `teamId` from `playerJoining.openTeams[]`. Your reservation, when present, is `playerJoining.ownTeam` with a `claimId`. |
 | Reservation | `{teamId, name, claimId, controllerWebsocketPath, credential}`. Give the whole object to the controller factory. Keep the replacement identifiers returned when resuming. |
-| Owned arena | `arenaId`, `kind`, `hostWebsocketPath`, `controllerWebsocketPath` and `teams[]`. Team entries expose `teamId`, `hasCredential` and, when applicable, `credentialVersion` and `playerClaimed`. |
+| Owned arena | `arenaId`, `kind`, `hostWebsocketPath`, `controllerWebsocketPath` and `teams[]`. Team entries expose `teamId`, `hasCredential` and, when applicable, `credentialVersion`. |
 | Practice | Create a lobby with `{}` for the scripted course, `{"mapId":"grass_field"}` for a built-in field, or `{"preset":{"tournamentId":"…","stage":0,"side":0}}` for a released stage. The response includes `arenaId`, both socket paths and `controllerCredential`. An ordinary reset takes `radius`, `topSpeed`, `forwardAcceleration`, `rearwardAcceleration`, `lateralAcceleration`, `angularAcceleration` and `flagSpeedMultiplier`. |
 | Tournament setup | `event` has a `title`, four `stages` and optional `manualAdvancement`. Each stage includes a `name`. Its `settings` accepts only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`, `jailLockSeconds` and `roster`. Use the stage's `map` to change the field or terrain. The top-level `access` controls visibility. |
 | Bracket detail | `tournament.rounds[stage][fixture]` holds teams, scores and the winner. `activeWave` is null or `{stage, fixtures}`. `liveFixtures[]` gives each arena's stage, index, watch path and phase. `myTeam` is null until registration. |
@@ -52,7 +51,7 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | `logout` | End the account session and clear its cookie. Success has an empty response body. |
 | `list_games` | List visible games with gameId, gameType, visibility, player and spectator counts, and available joining or viewing paths. |
 | `joinable_matches` | List match lobbies with available reservations. Choose a gameId and a teamId from playerJoining.openTeams before joining. |
-| `owned_arenas` | List arenas owned by this account with arenaId, kind, socket paths and team credential versions. Use these to resume hosting or rotate a key. |
+| `owned_arenas` | List arenas owned by this account with arenaId, kind, socket paths and team credential versions. Use these to resume hosting or reopen a team. |
 | `watch_link` | Mint a single-use spectator URL for a match you own, reserved, or play in a live fixture. Share the entire URL including its fragment. An unused link expires after five minutes. |
 
 ### Reserve or host a match
@@ -63,15 +62,17 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | `resume_team` | Recover your reservation using the match ID and current claimId. Save the returned replacement claimId and credential for subsequent calls. |
 | `leave_team` | Release your lobby reservation using the match ID and current claimId. Success has an empty response body. |
 | `match_defaults` | Fetch the complete default match configuration, including field, teams, roster and rates. Use it as the starting configuration for a new match. |
-| `create_match` | Host a match. Supply access, optional config from match defaults, and playerJoining to open reservations. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath and controllerCredentials. |
+| `create_match` | Host a match. Supply access, optional config from match defaults, and optional `claimTeam: { teamId, name }` to reserve an external team for this account before listing. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath, and the playerTeam grant when requested. |
 | `end_match` | Close the match identified by matchId and release the owner's hosting slot. Success has an empty response body. |
-| `rotate_credential` | Issue a team key as match owner. With `playerJoining` enabled, use `Some("*")` to claim only an open slot, the current `credentialVersion` to replace that key, or `None` for unconditional rotation. The response includes the new version. With `playerJoining` disabled (the default), rotation ignores the condition and returns only `teamId` and `credential`. Replacing a key disconnects its previous controller. |
-| `release_credential` | As owner of a lobby with `playerJoining` enabled, reopen a team slot using its current `credentialVersion`. A stale version fails the precondition. Success has an empty response body. |
+| `reopen_team` | As owner of a lobby, reopen a team slot using its current `credentialVersion`. A stale version fails the precondition. Success has an empty response body. |
 
 ### Practice
 
 | Method | When to use it |
 | --- | --- |
+| `practice_maps` | List available built-in fields with their IDs and display names. |
+| `practice_roster_size` | Preview runners per team. Pass an optional (tournament ID, stage index, side index) and private unlock grant. |
+| `create_practice_with_grant` | Create Practice with a private tournament stage and its unlock grant. |
 | `create_practice` | Create a practice lobby. Use an empty object for the scripted course, mapId for a built-in field, or a released stage preset. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and controllerCredential. |
 | `rotate_practice_credential` | Replace the owned practice arena's controller key. Pass the returned credential and the owned arena to the practice controller factory. |
 | `end_practice` | Close the practice arena identified by arenaId and release the owner's slot. Success has an empty response body. |
@@ -119,7 +120,7 @@ Each command that sends a game message returns its connection-local sequence on 
 
 | Command | Role and behavior |
 | --- | --- |
-| `configure_team` | Set your team's lobby display name and unit names or starting positions. Omitted fields keep their current values. During a round-ending countdown only starting-position changes are allowed. |
+| `configure_team` | Set your team's lobby display name and unit names, starting positions and headings. Omitted fields keep their current values. During a round-ending countdown only formation changes are allowed. |
 | `set_team_ready` | Set or clear your team's lobby readiness. In practice, setting true starts play, including after a reset. |
 | `send_inputs` | Send a batch for your team during running play, once per unit ID. Each axis must be finite and within [-1, 1]. Refresh active controls within 250 ms of simulation time and respect maxInputRateHz. |
 | `configure_match` | As host, apply a complete match configuration in the lobby. Fetch the defaults before editing field, teams, roster or timing. |
@@ -133,7 +134,7 @@ Each command that sends a game message returns its connection-local sequence on 
 
 ### Browser Local Practice
 
-Call `local_practice::Listener::bind().await?` and display `listener.code()`. For a development page use `Listener::for_origin(origin)` with its exact origin. Pass `&Client::local_practice()` to `listener.accept(...).await?` to receive the usual `Session`. Read the roster, optionally configure your team, send readiness and use the same event loop for movement. Dropping the listener before pairing cancels the invitation.
+Use the configured team command from Local Practice with the standard strategy runner. The browser supplies the loopback invitation, trusted origin and team ID through the launch environment. The capture tutorial uses the separate single-player listener and its printed pairing code.
 
 ## Protocol types and units
 
@@ -141,5 +142,5 @@ Open `protocol` in rustdoc for the full index of configuration types, enums, mes
 
 - **Steering.** `UnitInput` identifies one roster unit. All three axes are finite values from −1 to 1. Positive forward accelerates along its facing, positive lateral accelerates toward its local right, and positive turn rotates clockwise. Batch distinct owned units in a single command.
 - **State.** `StateSnapshot` contains the phase, scores, team connections, units and flags at the event tick. `UnitState` positions use field units, velocities use field units per second, and heading uses radians. World X increases right and Y down. A heading of zero faces right. Use the optional carrying flag ID on a unit or the optional carrier ID on a flag to track possession.
-- **Setup.** `UnitSetup` uses actual snapshot unit IDs. A starting position is a world-space center inside team territory. `ConfigureTeamPayload` can update the team name or selected units. Changing setup clears lobby readiness.
+- **Setup.** `UnitSetup` uses actual snapshot unit IDs. A starting position is a world-space center inside team territory. An optional starting rotation sets the heading in radians, clockwise from positive X. `ConfigureTeamPayload` can update the team name or selected units. Changing setup clears lobby readiness.
 - **Replies.** `AckPayload` identifies the accepted sequence. For inputs it also gives the earliest eligible simulation tick. A newer batch from the same team can supersede the inputs before that tick. `PongPayload` echoes the ping nonce. An absent countdown in `ScoreBreakPayload` clears the score-break display.

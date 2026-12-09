@@ -8,4 +8,4 @@ repository = "https://github.com/program-the-flag/sdk-rust"
 include = ["src/**", "Cargo.toml", "LICENSE"]
 
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }

@@ -1,6 +1,28 @@
 # Program the Flag Rust SDK
 
-Edit `bot/controller.rs` in the standalone checkout and run `cargo run --bin ptf` to open the player TUI with your bot selected. Choose **Play against CPU** for a default match with a live score and clock, or **Practice with this bot** for solo drills. Sign in or create a beta account, then press Enter on **Watch in browser**. In Practice, change the turn input in `bot/controller.rs` from zero to `0.75` and choose **Rebuild and restart my bot**.
+## 1. Capture a flag in the browser demo
+
+Open the [capture demo](https://programtheflag.dev/how-to-play.html#demo), try the Browser tab and its copyable JavaScript, or select your SDK tab and run this command from the standalone SDK checkout.
+
+```sh
+cargo run --locked -p program-the-flag-sdk --example how-to-play-demo
+```
+
+Paste the pairing code into the page. The bot joins, signals ready, picks up the flag, brakes, turns, and accelerates home. Edit the strategy in `sdk/rust/examples/how-to-play-demo.rs`. When testing on another origin, use the command shown on that page.
+
+## 2. Run a practice match
+
+From the same checkout, start a private hosted Practice arena. For a local server, set `PTF_SERVER_URL` to its origin first.
+
+```sh
+cargo run --locked -p program-the-flag-sdk --example practice-match
+```
+
+Sign in when prompted and open **Watch practice** in a browser signed into the same account. The first unit circles on open grass. Press Ctrl+C to end the arena. In `controls` in `sdk/rust/examples/practice-match.rs`, change the turn input from `0.75` to `0.0`. Run the command again and open its new watch link to see the runner accelerate straight ahead.
+
+## Play with your own controller
+
+Edit `bot/controller.rs` in the standalone checkout and run `cargo run --bin ptf` to open the player TUI with your bot selected. Choose **Play against CPU** for a default match with a live score and clock, or **Practice with this bot** to choose a scripted course, built-in map, or released tournament preset. Sign in, review your controller and roster, then start Practice. Choose **Watch in browser** to see it run.
 
 For an official tournament, run `cargo run --locked --bin ptf -- enter TOURNAMENT_ID` from this checkout. The command builds your edited starter, registers or resumes your team, and waits for fixtures. For headless sign-in or a team key already issued by the website, see the [tournament launch instructions](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal).
 
@@ -8,23 +30,18 @@ Your starter receives each fixture's resolved terrain and roster through `contex
 
 [Browse the Rust API reference](API.md). It covers account operations, JSON requests, sessions and protocol types. For searchable methods, fields and enum variants, run `cargo doc --workspace --no-deps --locked` in the standalone checkout and open `target/doc/program_the_flag_sdk/index.html`.
 
-## Play from this SDK
+## Host or join a match
 
 For a local game, set `PTF_SERVER_URL` to the origin of the player's homepage. Run `cargo fetch --locked` from this checkout, then choose a journey.
 
 ```sh
-cargo run --locked -p program-the-flag-sdk --example demo -- practice
-cargo run --locked -p program-the-flag-sdk --example demo -- host
-cargo run --locked -p program-the-flag-sdk --example demo -- join LOBBY_ID
+cargo run --locked -p program-the-flag-sdk --example practice-match -- host
+cargo run --locked -p program-the-flag-sdk --example practice-match -- join LOBBY_ID
 ```
-
-Edit `controls` in `sdk/rust/examples/demo.rs` to change your strategy. Use the watch URL printed by the command. Keep the process running until you finish watching. Ctrl+C releases the Practice arena or hosted match. A guest needs a separate single-use link (`--guest-link`).
 
 Join accepts the full ID or the unique eight-character ID in Games and obtains a fresh team key. To play again, run the same controller with the new ID. For an existing reservation, Games provides a command with your private environment. Pass `--replace` only to revoke its current key and disconnect its bot. Private lobbies accept `PTF_MATCH_PASSWORD`. See [player workflows](PLAYER_GUIDE.md).
 
 The website has walkthroughs for [Practice](https://programtheflag.dev/how-to-play.html#practice), [hosting](https://programtheflag.dev/how-to-play.html#host), and [joining](https://programtheflag.dev/how-to-play.html#connect). For a local game, open those paths on your local origin.
-
-The demo moves the first unit on your team in a circle on open grass. It sends steady forward and turn inputs, and waits while that unit is jailed.
 
 To build a strategy for the shared `ptf` CLI, use `runner::run(strategy).await`.
 See `BOT_CONTRACT.md` in the export for the launch contract.
@@ -37,21 +54,13 @@ and secure `wss://` endpoints. The TLS backend uses the platform trust store.
 
 ## Browser-local Practice
 
-Sign in and open [Local Practice](https://programtheflag.dev/local_practice). Choose a map, then run `cargo run --example controller -- --local-practice` from the SDK checkout. Paste the printed code, choose **Connect bot**, and allow loopback access. The example joins the lobby, signals readiness, and moves units while you watch in the same tab. For your own strategy, accept a session and run your usual event loop.
-
-```rust
-let listener = program_the_flag_sdk::local_practice::Listener::bind().await?;
-println!("Pairing code: {}", listener.code());
-let client = program_the_flag_sdk::Client::local_practice();
-let mut session = listener.accept(&client).await?;
-```
+Sign in and open [Local Practice](https://programtheflag.dev/practice/local/). Choose your map and configure external or CPU teams, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and run the complete command from this checkout. It runs your strategy in `bot/controller.rs`. Allow local-network access, then click **Start match** in the browser. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
 
 ## Run the example
 
 Use Rust 1.99.1 or newer. Sign in to `programtheflag.dev` with your Program the
 Flag account and reserve a team in Games. From the repository root, run the
-example with the controller URL, team ID, and credential for your team. For a
-host-managed team, get the connection details from the host.
+example with the controller URL, team ID, and credential for your team.
 
 ```sh
 PTF_URL=wss://programtheflag.dev/ws/v2/matches/MATCH_ID/controller \

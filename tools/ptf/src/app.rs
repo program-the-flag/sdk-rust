@@ -1,5 +1,6 @@
 mod menu;
 mod quick_play;
+mod tournament;
 
 use quick_play::MatchReadout;
 
@@ -25,17 +26,66 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PracticeField {
+    Scripted,
+    Builtin {
+        id: String,
+        name: String,
+    },
+    Tournament {
+        id: String,
+        stage: usize,
+        side: usize,
+        name: String,
+    },
+}
+
+impl PracticeField {
+    fn label(&self) -> String {
+        match self {
+            Self::Scripted => "Scripted training course".into(),
+            Self::Builtin { name, .. } => name.clone(),
+            Self::Tournament { name, side, .. } => format!("{name} · side {}", side + 1),
+        }
+    }
+
+    fn preset(&self) -> Option<(&str, usize, usize)> {
+        match self {
+            Self::Tournament {
+                id, stage, side, ..
+            } => Some((id, *stage, *side)),
+            _ => None,
+        }
+    }
+
+    fn setup(&self) -> Value {
+        match self {
+            Self::Scripted => json!({}),
+            Self::Builtin { id, .. } => json!({ "mapId": id }),
+            Self::Tournament {
+                id, stage, side, ..
+            } => json!({ "preset": { "tournamentId": id, "stage": stage, "side": side } }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Main,
     Profiles,
     Bots,
     Practice,
+    PracticeSetup(PracticeField),
+    PracticeFields,
+    Local,
     Matches,
     Lobby(String),
     RunningMatch(String),
     Tournaments,
     Logs,
     Tournament(String),
+    Fixtures(String),
+    Fixture(String, usize, usize),
 }
 
 impl Page {
@@ -52,17 +102,22 @@ impl Page {
         matches!(
             self,
             Self::Practice
+                | Self::PracticeSetup(_)
+                | Self::PracticeFields
                 | Self::Matches
                 | Self::RunningMatch(_)
                 | Self::Lobby(_)
                 | Self::Tournaments
+                | Self::Fixtures(_)
+                | Self::Fixture(..)
                 | Self::Tournament(_)
         )
     }
     pub fn tab(&self) -> usize {
         let parent = match self {
             Self::Lobby(_) | Self::RunningMatch(_) => &Self::Matches,
-            Self::Tournament(_) => &Self::Tournaments,
+            Self::Local | Self::PracticeSetup(_) | Self::PracticeFields => &Self::Practice,
+            Self::Tournament(_) | Self::Fixtures(_) | Self::Fixture(..) => &Self::Tournaments,
             page => page,
         };
         Self::TABS
@@ -82,10 +137,16 @@ pub const TAB_LABELS: [&str; 7] = [
     "Logs",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Open(Page),
-    Demo,
+    LaunchPractice(PracticeField, bool),
+    Local,
+    LocalLaunch(String),
+    LocalRestart(String),
+    LocalStop(String),
+    LocalWatch,
+    LocalEnd,
     FindLobby,
     Handover(Value),
     AddProfile,
@@ -117,8 +178,8 @@ pub enum Action {
     Unlock(String),
     Register(String),
     Follow(String, bool),
-    EventStatus(String),
-    EventWatch(String),
+    EventWatch(String, usize, usize, String),
+    EventReplay(String, usize, usize),
     CreateEvent,
     ManageEvent(String, EventCommand),
     Quit,
@@ -128,7 +189,13 @@ impl Action {
     fn needs_login(&self) -> bool {
         match self {
             Self::Open(page) => page.needs_login(),
-            Self::AddProfile
+            Self::Local
+            | Self::LocalLaunch(_)
+            | Self::LocalRestart(_)
+            | Self::LocalStop(_)
+            | Self::LocalWatch
+            | Self::LocalEnd
+            | Self::AddProfile
             | Self::Switch(_)
             | Self::Login(_)
             | Self::Team
@@ -143,7 +210,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum HostCommand {
     Start,
     Pause,
@@ -152,12 +219,12 @@ pub enum HostCommand {
     ResetPractice,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum EventCommand {
     Lock,
     Prepare(usize, usize),
     Start(usize, usize),
-    Retry(usize, usize),
+    Retry(usize, usize, String),
     Advance(usize),
     End,
 }
@@ -257,9 +324,11 @@ pub struct App {
     page: Page,
     host: Option<Host>,
     active: Option<ActiveBot>,
+    local: Option<crate::local::LocalMatch>,
     event_grants: HashMap<String, Zeroizing<String>>,
     event_credentials: HashMap<String, Zeroizing<String>>,
     event_page: (bool, usize),
+    events: HashMap<String, tournament::Snapshot>,
     watch_url: Option<String>,
     names: HashMap<String, String>,
 }
@@ -315,15 +384,44 @@ impl App {
             page: Page::Main,
             host: None,
             active: None,
+            local: None,
             event_grants: HashMap::new(),
             event_credentials: HashMap::new(),
             event_page: (false, 0),
+            events: HashMap::new(),
             watch_url: None,
             names: HashMap::new(),
         })
     }
 
+    pub async fn open_local(&mut self, options: crate::local::Options) -> Result<()> {
+        if self.local.is_none() {
+            let game = crate::local::LocalMatch::new(&options, &self.api.origin()).await?;
+            if options.attach.is_none() {
+                crate::tui::open_url(&game.lobby_url)?;
+            }
+            self.local = Some(game);
+        }
+        self.page = Page::Local;
+        Ok(())
+    }
+
+    pub fn poll_local(&mut self) -> Result<bool> {
+        let Some(game) = &mut self.local else {
+            return Ok(false);
+        };
+        if game.ended() {
+            self.local = None;
+            self.journal.log("Local browser connection closed".into());
+            return Ok(self.page == Page::Local);
+        }
+        Ok(game.poll(&self.journal)? && self.page == Page::Local)
+    }
+
     pub async fn restore_login(&mut self) -> Result<String> {
+        if self.page == Page::Local {
+            return Ok(String::new());
+        }
         let mut warning = "";
         if !self.settings.current().email.is_empty() {
             match self.key("account").and_then(|entry| entry.get_password()) {
@@ -374,6 +472,7 @@ impl App {
         self.api = api;
         self.active = None;
         self.signed_in = false;
+        self.events.clear();
         self.event_grants.clear();
         self.event_credentials.clear();
         self.names.clear();
@@ -403,6 +502,7 @@ impl App {
             return false;
         }
         self.signed_in = false;
+        self.events.clear();
         let _ = self.api.import_session(None);
         if self.page.needs_login() {
             self.pending = Some(Item::open(self.page.clone()));
@@ -422,9 +522,10 @@ impl App {
             self.prompt = Some(self.login_item());
         } else if matches!(
             item.action,
-            Action::Practice
+            Action::LaunchPractice(_, false)
                 | Action::QuickPlay
                 | Action::Handover(_)
+                | Action::Follow(..)
                 | Action::Join(_, _)
                 | Action::RecoverClaim(_, _)
         ) && self.manifest().is_err()
@@ -494,7 +595,7 @@ impl App {
         self.build_selected(cancel).await
     }
 
-    fn is_demo_arena(&self, id: &str) -> bool {
+    fn is_example_arena(&self, id: &str) -> bool {
         self.active.as_ref().is_some_and(|bot| {
             bot.manifest.is_none()
                 && matches!(&bot.target, Target::Practice(current) if id == current)
@@ -727,6 +828,9 @@ impl App {
     }
 
     pub async fn quit_summary(&self) -> String {
+        if self.page == Page::Local && !self.signed_in {
+            return String::new();
+        }
         let arenas = self.api.owned_arenas().await.ok();
         let mut names: Vec<String> = arenas
             .as_ref()
@@ -737,7 +841,7 @@ impl App {
             .map(|arena| format!("{} {}", value(arena, "kind"), value(arena, "arenaId")))
             .collect();
         if let Ok(event) = self.api.owned_tournament().await
-            && let Some(id) = event["id"].as_str().or(event["tournament"]["id"].as_str())
+            && let Some(id) = event["id"].as_str()
         {
             names.push(format!("tournament {id}"));
         }
@@ -760,6 +864,41 @@ impl App {
             Action::Open(page) => {
                 self.after_selection = None;
                 self.page = page;
+            }
+            Action::Local => self.open_local(Default::default()).await?,
+            Action::LocalLaunch(team) | Action::LocalRestart(team) => {
+                let local = self
+                    .local
+                    .as_mut()
+                    .ok_or_else(|| err("Open Local Practice first"))?;
+                let path = if get(0).is_empty() {
+                    local
+                        .projects
+                        .get(&team)
+                        .cloned()
+                        .ok_or_else(|| err("Choose a bot project"))?
+                } else {
+                    std::path::PathBuf::from(get(0))
+                };
+                local.launch(&team, &path, cancel, &self.journal).await?;
+                return Ok(format!("Launched bot for {team}"));
+            }
+            Action::LocalStop(team) => {
+                if let Some(local) = &mut self.local {
+                    local.stop(&team);
+                }
+            }
+            Action::LocalWatch => {
+                let url = self
+                    .local
+                    .as_ref()
+                    .and_then(|l| l.watch_url())
+                    .ok_or_else(|| err("Waiting for browser lobby"))?;
+                crate::tui::open_url(&url)?;
+            }
+            Action::LocalEnd => {
+                self.local = None;
+                self.page = Page::Main;
             }
             Action::FindLobby => {
                 let games = self.api.list_games().await?;
@@ -801,6 +940,7 @@ impl App {
                 self.signed_in = true;
                 if !same_account {
                     self.active = None;
+                    self.events.clear();
                     self.event_grants.clear();
                     self.event_credentials.clear();
                     self.names.clear();
@@ -829,6 +969,7 @@ impl App {
                 self.api.import_session(None)?;
                 self.signed_in = false;
                 self.active = None;
+                self.events.clear();
                 self.event_grants.clear();
                 self.event_credentials.clear();
                 self.watch_url = None;
@@ -862,15 +1003,23 @@ impl App {
                 bot.prepare(&self.journal, cancel).await?;
                 return Ok(format!("{} is ready", bot.name));
             }
-            Action::Demo | Action::Practice => {
-                let demo = matches!(action, Action::Demo);
-                let (bot, manifest) = if demo {
+            Action::Practice => {
+                self.page = Page::PracticeSetup(PracticeField::Scripted);
+            }
+            Action::LaunchPractice(field, example) => {
+                let (bot, manifest) = if example {
                     self.ensure_bot_stopped()?;
-                    (Bot::demo()?, None)
+                    (Bot::practice_example()?, None)
                 } else {
                     self.prepared(cancel).await?
                 };
-                let arena = self.api.create_practice(&json!({})).await?;
+                let grant = field
+                    .preset()
+                    .and_then(|(id, _, _)| self.event_grants.get(id));
+                let arena = self
+                    .api
+                    .create_practice_with_grant(&field.setup(), grant.map(|v| v.as_str()))
+                    .await?;
                 let id = string(&arena, "arenaId")?.to_owned();
                 let result = self
                     .connection(&arena, &arena, "practice", name())
@@ -900,8 +1049,8 @@ impl App {
                 }
                 let (bot, manifest) = self.build_selected(cancel).await?;
                 if handover {
-                    if !self.is_demo_arena(string(arena, "arenaId")?) {
-                        return Err(err("This arena is no longer running your demo"));
+                    if !self.is_example_arena(string(arena, "arenaId")?) {
+                        return Err(err("This arena is no longer running your practice example"));
                     }
                     self.stop().await;
                 }
@@ -928,7 +1077,7 @@ impl App {
                     .ok_or_else(|| err("There is no bot session to restart"))?;
                 let bot = match &active.manifest {
                     Some(path) => Bot::load(path)?,
-                    None => Bot::demo()?,
+                    None => Bot::practice_example()?,
                 };
                 // Keep the current bot connected until the new build is ready.
                 bot.prepare(&self.journal, cancel).await?;
@@ -1041,7 +1190,7 @@ impl App {
                 };
                 let arena = self
                     .api
-                    .create_match(&json!({"access":access,"config":config,"playerJoining":true}))
+                    .create_match(&json!({"access":access,"config":config}))
                     .await?;
                 let id = string(&arena, "matchId")?.to_owned();
                 self.names.insert(id.clone(), get(0).trim().into());
@@ -1120,6 +1269,12 @@ impl App {
             }
             Action::Follow(id, replace) => {
                 let (bot, manifest) = self.prepared(cancel).await?;
+                let state = self.api.participation(&id).await?;
+                if !matches!(state["status"].as_str(), Some("waiting" | "playable")) {
+                    return Err(err(
+                        "Your tournament run has finished. Open the fixture results.",
+                    ));
+                }
                 let kind = format!("event:{id}");
                 let saved = if replace {
                     None
@@ -1166,22 +1321,29 @@ impl App {
                     );
                 }
             }
-            Action::EventStatus(id) => {
-                let state = self.api.participation(&id).await?;
-                let results = state["results"].as_array().map(Vec::len).unwrap_or(0);
-                return Ok(format!(
-                    "Tournament: {} · {results} recorded results",
-                    value(&state, "status")
-                ));
+            Action::EventWatch(id, stage, index, match_id) => {
+                self.watch_url = None;
+                let url = self.fixture_watch_url(&id, stage, index, &match_id).await?;
+                crate::tui::open_url(url.as_str())?;
+                return Ok("Opened live fixture in browser".into());
             }
-            Action::EventWatch(id) => {
-                let state = self.api.participation(&id).await?;
-                self.watch_url = Some(
-                    self.api
-                        .watch_link(string(&state, "matchId")?)
-                        .await?
-                        .into(),
-                );
+            Action::EventReplay(id, stage, index) => {
+                let detail = self
+                    .api
+                    .tournament(&id, self.event_grants.get(&id).map(|g| g.as_str()))
+                    .await?;
+                if detail["tournament"]["rounds"][stage][index]["hasReplay"] != true {
+                    return Err(err(
+                        "This replay is unavailable. Refresh to see the latest fixtures.",
+                    ));
+                }
+                crate::tui::open_url(&tournament::replay_url(
+                    &self.api.origin(),
+                    &id,
+                    stage,
+                    index,
+                )?)?;
+                return Ok("Opened fixture replay".into());
             }
             Action::CreateEvent => {
                 let payload = if get(4).is_empty() {
@@ -1203,27 +1365,38 @@ impl App {
                 let event = self.api.create_tournament(&payload).await?;
                 self.page = Page::Tournament(string(&event, "id")?.into());
             }
-            Action::ManageEvent(id, command) => match command {
-                EventCommand::Lock => {
-                    self.api.lock_registration(&id).await?;
+            Action::ManageEvent(id, command) => {
+                let detail = self
+                    .api
+                    .tournament(&id, self.event_grants.get(&id).map(|g| g.as_str()))
+                    .await?;
+                let mut available = Vec::new();
+                tournament::organizer_items(&id, &detail, &mut available);
+                if !available.iter().any(|item| matches!(&item.action, Action::ManageEvent(_, current) if current == &command)) {
+                    return Err(err("Tournament changed. Review the current organizer actions."));
                 }
-                EventCommand::Prepare(stage, fixture) => {
-                    self.api.prepare_wave(&id, stage, fixture).await?;
+                match command {
+                    EventCommand::Lock => {
+                        self.api.lock_registration(&id).await?;
+                    }
+                    EventCommand::Prepare(stage, fixture) => {
+                        self.api.prepare_wave(&id, stage, fixture).await?;
+                    }
+                    EventCommand::Start(stage, fixture) => {
+                        self.api.start_wave(&id, stage, fixture).await?;
+                    }
+                    EventCommand::Retry(stage, fixture, _) => {
+                        self.api.retry_event_fixture(&id, stage, fixture).await?;
+                    }
+                    EventCommand::Advance(stage) => {
+                        self.api.advance_stage(&id, stage).await?;
+                    }
+                    EventCommand::End => {
+                        self.api.delete_tournament(&id).await?;
+                        self.page = Page::Tournaments;
+                    }
                 }
-                EventCommand::Start(stage, fixture) => {
-                    self.api.start_wave(&id, stage, fixture).await?;
-                }
-                EventCommand::Retry(stage, fixture) => {
-                    self.api.retry_event_fixture(&id, stage, fixture).await?;
-                }
-                EventCommand::Advance(stage) => {
-                    self.api.advance_stage(&id, stage).await?;
-                }
-                EventCommand::End => {
-                    self.api.delete_tournament(&id).await?;
-                    self.page = Page::Tournaments;
-                }
-            },
+            }
             Action::Quit => self.stop().await,
         }
         Ok("Done".into())
@@ -1314,8 +1487,12 @@ fn string<'a>(object: &'a Value, key: &str) -> Result<&'a str> {
 fn value<'a>(object: &'a Value, key: &str) -> &'a str {
     object[key].as_str().unwrap_or("—")
 }
-fn entries(value: &Value) -> impl DoubleEndedIterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
+fn entries(value: &Value) -> std::slice::Iter<'_, Value> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
 }
 
 fn access(visibility: &str, password: &str) -> Result<Value> {
@@ -1390,6 +1567,63 @@ fn after_cleanup(
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn practice_defaults_to_drills_and_keeps_field_during_bot_selection() {
+        let mut app = App::with_settings(Journal::default(), None, Settings::default()).unwrap();
+        app.signed_in = true;
+        let (_tx, mut cancel) = watch::channel(false);
+        app.starter = Some("controller.mjs".into());
+        let item = app
+            .view()
+            .await
+            .items
+            .into_iter()
+            .find(|item| item.label == "Practice with this bot")
+            .unwrap();
+        app.select(item, &mut cancel).await.unwrap();
+        assert_eq!(app.page, Page::PracticeSetup(PracticeField::Scripted));
+        app.starter = None;
+        assert_eq!(PracticeField::Scripted.setup(), json!({}));
+        let field = PracticeField::Builtin {
+            id: "red_gulch".into(),
+            name: "Red Gulch".into(),
+        };
+        assert_eq!(field.setup(), json!({"mapId":"red_gulch"}));
+        app.select(
+            Item::new(
+                "Select controller",
+                Action::LaunchPractice(field.clone(), false),
+            ),
+            &mut cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.page, Page::Bots);
+        assert!(
+            matches!(app.after_selection.unwrap().action, Action::LaunchPractice(saved, false) if saved == field)
+        );
+    }
+
+    #[test]
+    fn only_released_tournament_stages_offer_both_practice_sides() {
+        let event = json!({"title":"Cup", "releasedStages":1, "tournament":{"config":{"stages":[
+            {"name":"Groups"}, {"name":"Final"}
+        ]}}});
+        let mut items = Vec::new();
+        App::practice_stage_items("cup", &event, &mut items);
+        assert_eq!(items.len(), 2);
+        for (side, item) in items.iter().enumerate() {
+            let Action::Open(Page::PracticeSetup(field)) = &item.action else {
+                panic!("expected practice setup")
+            };
+            assert_eq!(field.preset(), Some(("cup", 0, side)));
+            assert_eq!(
+                field.setup(),
+                json!({"preset":{"tournamentId":"cup","stage":0,"side":side}})
+            );
+        }
+    }
 
     #[test]
     fn resolves_only_games_links_and_unique_match_ids() {
@@ -1468,9 +1702,10 @@ mod menu_tests {
             [
                 "Login",
                 "Play against CPU",
-                "Run demo bot",
+                "Run practice example",
                 "My bots",
                 "Run my bot in Practice",
+                "Local Practice",
                 "Join by link or lobby ID"
             ]
         );
@@ -1502,9 +1737,10 @@ mod menu_tests {
             labels(&app.view().await),
             [
                 "Play against CPU",
-                "Run demo bot",
+                "Run practice example",
                 "My bots",
                 "Run my bot in Practice",
+                "Local Practice",
                 "Join by link or lobby ID",
                 "Logout"
             ]

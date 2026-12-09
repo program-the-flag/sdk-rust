@@ -1,6 +1,6 @@
 //! Protocol-v2 MessagePack state frames. Only a fully validated keyframe can replace the baseline.
 use crate::{Error, MAX_MESSAGE_BYTES, protocol::*};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use std::{collections::HashSet, io::Cursor};
 
 #[derive(Deserialize)]
@@ -12,27 +12,13 @@ struct Index(
 
 type TeamRow = (bool, Option<String>, Option<u64>);
 #[derive(Deserialize)]
-struct UnitRow(
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    bool,
-    Option<usize>,
-    #[serde(default, deserialize_with = "jail_lock")] Option<bool>,
-);
+struct UnitRow(f32, f32, f32, f32, f32, f32, bool, Option<usize>, bool);
 
-fn jail_lock<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(deserializer).map(Some)
-}
 type FlagRow = (f32, f32, Option<usize>, bool, bool);
 
 #[derive(Deserialize)]
 struct Frame(
     u8,
-    u16,
     u8,
     u64,
     u64,
@@ -68,7 +54,7 @@ impl Index {
 
 #[derive(Default)]
 pub(crate) struct Decoder {
-    baseline: Option<(u64, u8, Index)>,
+    baseline: Option<(u64, Index)>,
     latest_version: u64,
 }
 
@@ -84,23 +70,10 @@ impl Decoder {
             return Err(Error::protocol("state frame too large"));
         }
         let mut de = rmp_serde::Deserializer::new(Cursor::new(bytes));
-        let Frame(
-            wire,
-            protocol,
-            kind,
-            version,
-            base,
-            tick,
-            phase,
-            new_index,
-            scores,
-            teams,
-            units,
-            flags,
-        ) = Frame::deserialize(&mut de).map_err(Error::protocol)?;
+        let Frame(wire, kind, version, base, tick, phase, new_index, scores, teams, units, flags) =
+            Frame::deserialize(&mut de).map_err(Error::protocol)?;
         if de.position() != bytes.len() as u64
-            || !matches!(wire, 1 | 2)
-            || protocol != PROTOCOL_VERSION
+            || wire != 2
             || !(1..=MAX_WIRE_INTEGER).contains(&version)
             || tick > MAX_WIRE_INTEGER
         {
@@ -124,8 +97,7 @@ impl Decoder {
                 |&UnitRow(x, y, vx, vy, rot, spin, jailed, carried, jail_locked)| {
                     ![x, y, vx, vy, rot, spin].into_iter().all(f32::is_finite)
                         || carried.is_some_and(|i| i >= flags.len())
-                        || jail_locked.is_some() != (wire == 2)
-                        || jail_locked == Some(true) && !jailed
+                        || jail_locked && !jailed
                 },
             )
             || flags.iter().any(|&(x, y, carrier, _, _)| {
@@ -137,7 +109,7 @@ impl Decoder {
         let index = match (kind, base, &new_index) {
             (1, 0, Some(index)) if index.valid() => index,
             (2, 1.., None) if base < version => match &self.baseline {
-                Some((saved, saved_wire, index)) if (*saved, *saved_wire) == (base, wire) => index,
+                Some((saved, index)) if *saved == base => index,
                 _ => return Ok(Decoded::MissingBaseline),
             },
             _ => {
@@ -158,9 +130,9 @@ impl Decoder {
                 && self
                     .baseline
                     .as_ref()
-                    .is_none_or(|(saved, _, _)| version > *saved)
+                    .is_none_or(|(saved, _)| version > *saved)
             {
-                self.baseline = Some((version, wire, index));
+                self.baseline = Some((version, index));
             }
             return Ok(Decoded::Stale);
         }
@@ -215,7 +187,7 @@ impl Decoder {
                         rotation,
                         angular_velocity,
                         jailed,
-                        jail_locked: jail_locked.unwrap_or(false),
+                        jail_locked,
                         carrying_flag_id: flag.map(|i| flag_ids[i].0.clone()),
                     },
                 )
@@ -236,7 +208,7 @@ impl Decoder {
                 .collect(),
         };
         if let Some(index) = new_index {
-            self.baseline = Some((version, wire, index));
+            self.baseline = Some((version, index));
         }
         self.latest_version = version;
         Ok(Decoded::Snapshot(tick, snapshot))
@@ -260,25 +232,11 @@ mod tests {
     #[test]
     fn decodes_jail_lock_and_recovers_its_own_baseline() {
         let mut decoder = Decoder::default();
-        let Ok(Decoded::Snapshot(_, legacy)) = decoder.decode(&fixture("keyframe")) else {
-            panic!("expected a legacy snapshot");
-        };
-        assert!(!legacy.units[1].jail_locked);
-        assert!(matches!(
-            decoder.decode(&fixture("jail_dynamic")),
-            Ok(Decoded::MissingBaseline)
-        ));
-        assert!(matches!(
-            decoder.decode(&fixture("jail_keyframe")),
-            Ok(Decoded::Stale)
-        ));
-
-        let mut decoder = Decoder::default();
-        let Ok(Decoded::Snapshot(_, locked)) = decoder.decode(&fixture("jail_keyframe")) else {
+        let Ok(Decoded::Snapshot(_, locked)) = decoder.decode(&fixture("keyframe")) else {
             panic!("expected a jail snapshot");
         };
         assert!(locked.units[1].jail_locked);
-        let Ok(Decoded::Snapshot(_, unlocked)) = decoder.decode(&fixture("jail_dynamic")) else {
+        let Ok(Decoded::Snapshot(_, unlocked)) = decoder.decode(&fixture("dynamic")) else {
             panic!("expected an unlocked snapshot");
         };
         assert!(unlocked.units[1].jailed);
@@ -291,18 +249,18 @@ mod tests {
         let keyframe = fixture("keyframe");
         let mut dynamic: serde_json::Value = rmp_serde::from_slice(&fixture("dynamic")).unwrap();
         decoder.decode(&keyframe).unwrap();
-        dynamic[3] = 4.into();
+        dynamic[2] = 4.into();
         decoder
             .decode(&rmp_serde::to_vec(&dynamic).unwrap())
             .unwrap();
 
         let mut recovered: serde_json::Value = rmp_serde::from_slice(&keyframe).unwrap();
-        recovered[3] = 3.into();
+        recovered[2] = 3.into();
         let bytes = rmp_serde::to_vec(&recovered).unwrap();
         assert!(matches!(decoder.decode(&bytes), Ok(Decoded::Stale)));
         assert!(matches!(decoder.decode(&keyframe), Ok(Decoded::Stale)));
-        dynamic[3] = 5.into();
-        dynamic[4] = 3.into();
+        dynamic[2] = 5.into();
+        dynamic[3] = 3.into();
         assert!(matches!(
             decoder.decode(&rmp_serde::to_vec(&dynamic).unwrap()),
             Ok(Decoded::Snapshot(..))
@@ -319,14 +277,14 @@ mod tests {
         ));
         let original: serde_json::Value = rmp_serde::from_slice(&keyframe).unwrap();
         for (row, replacement) in [
-            (0, serde_json::json!(2)),
-            (3, serde_json::json!(MAX_WIRE_INTEGER + 1)),
-            (6, serde_json::json!("unknown")),
-            (8, serde_json::json!([])),
-            (11, serde_json::json!([[0, 0, 999, true, false]])),
+            (0, serde_json::json!(1)),
+            (2, serde_json::json!(MAX_WIRE_INTEGER + 1)),
+            (5, serde_json::json!("unknown")),
+            (7, serde_json::json!([])),
+            (10, serde_json::json!([[0, 0, 999, true, false]])),
         ] {
             let mut invalid = original.clone();
-            invalid[3] = 3.into();
+            invalid[2] = 3.into();
             invalid[row] = replacement;
             assert!(matches!(
                 decoder.decode(&rmp_serde::to_vec(&invalid).unwrap()),

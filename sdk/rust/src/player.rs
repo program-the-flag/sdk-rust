@@ -231,15 +231,6 @@ impl PlayerClient {
             field(grant, "credential")?,
         ))
     }
-    /// Create a team socket from a hosted match's controllerWebsocketPath and a credential containing
-    /// teamId and credential.
-    pub fn match_controller(&self, arena: &Value, grant: &Value) -> Result<Client> {
-        Ok(Client::controller(
-            self.websocket_url(field(arena, "controllerWebsocketPath")?)?,
-            field(grant, "teamId")?,
-            field(grant, "credential")?,
-        ))
-    }
     /// Create the player socket from a new practice arena's controllerWebsocketPath and
     /// controllerCredential, or supply a rotated grant with credential when resuming.
     pub fn practice_controller(&self, arena: &Value, grant: Option<&Value>) -> Result<Client> {
@@ -321,7 +312,7 @@ impl PlayerClient {
         self.request(Method::GET, "games".into(), None, &[]).await
     }
     /// List arenas owned by this account with arenaId, kind, socket paths and team credential
-    /// versions. Use these to resume hosting or rotate a key.
+    /// versions. Use these to resume hosting or reopen a team.
     pub async fn owned_arenas(&self) -> Result<Value> {
         self.request(Method::GET, "arenas".into(), None, &[]).await
     }
@@ -331,9 +322,8 @@ impl PlayerClient {
         self.request(Method::GET, "matches/default-config".into(), None, &[])
             .await
     }
-    /// Host a match. Supply access, optional config from match defaults, and playerJoining to open
-    /// reservations. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath and
-    /// controllerCredentials.
+    /// Host a match with explicit access and optional configuration. Include `claimTeam` with
+    /// `teamId` and `name` to reserve a team for this account and receive its `playerTeam` grant.
     pub async fn create_match(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "matches".into(), Some(setup.clone()), &[])
             .await
@@ -383,68 +373,69 @@ impl PlayerClient {
         )
         .await
     }
-    /// Issue a team key as match owner. With `playerJoining` enabled, use `Some("*")` to claim
-    /// only an open slot, its current `credentialVersion` to replace that key, or `None` for
-    /// unconditional rotation. The response includes the new `credentialVersion`.
-    /// With `playerJoining` disabled (the default), rotation ignores the condition and returns
-    /// only `teamId` and `credential`. Replacing a key disconnects its previous controller.
-    pub async fn rotate_credential(
-        &self,
-        id: &str,
-        team_id: &str,
-        version: Option<&str>,
-    ) -> Result<Value> {
-        let formatted;
-        let headers = match version {
-            Some("*") => vec![("if-none-match", "*")],
-            Some(v) => {
-                formatted = format!("\"{v}\"");
-                vec![("if-match", formatted.as_str())]
-            }
-            None => vec![],
-        };
-        self.request(
-            Method::PUT,
-            format!(
-                "matches/{}/controller-credentials/{}",
-                seg(id)?,
-                seg(team_id)?
-            ),
-            None,
-            &headers,
-        )
-        .await
-    }
-    /// As owner of a lobby with `playerJoining` enabled, reopen a team slot using its current
+    /// As owner of a lobby, reopen a team slot using its current
     /// `credentialVersion`. A stale version fails the precondition. Success has an empty body.
-    pub async fn release_credential(
-        &self,
-        id: &str,
-        team_id: &str,
-        version: &str,
-    ) -> Result<Value> {
+    pub async fn reopen_team(&self, id: &str, team_id: &str, version: &str) -> Result<Value> {
         let quoted = format!("\"{version}\"");
         self.request(
             Method::DELETE,
-            format!(
-                "matches/{}/controller-credentials/{}",
-                seg(id)?,
-                seg(team_id)?
-            ),
+            format!("matches/{}/teams/{}/reservation", seg(id)?, seg(team_id)?),
             None,
             &[("if-match", &quoted)],
         )
         .await
     }
+    /// List built-in Online Practice fields by id and display name.
+    pub async fn practice_maps(&self) -> Result<Value> {
+        self.request(Method::GET, "practice-arenas/maps".into(), None, &[])
+            .await
+    }
+
+    /// Preview runners per team for the default roster or a released tournament stage and side.
+    pub async fn practice_roster_size(
+        &self,
+        preset: Option<(&str, usize, usize)>,
+        grant: Option<&str>,
+    ) -> Result<u64> {
+        let mut path = String::from("practice-arenas/roster-size");
+        if let Some((id, stage, side)) = preset {
+            path.push_str(&format!(
+                "?tournamentId={}&stage={stage}&side={side}",
+                seg(id)?
+            ));
+        }
+        let headers: Vec<_> = grant
+            .map(|v| ("x-ptf-tournament-grant", v))
+            .into_iter()
+            .collect();
+        self.request(Method::GET, path, None, &headers)
+            .await?
+            .as_u64()
+            .ok_or_else(|| PlayerError::Invalid("Invalid Practice roster size".into()))
+    }
+
     /// Create a practice lobby. Supply an empty object for the scripted course, mapId for a
     /// built-in field, or a released stage preset. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and
     /// controllerCredential.
     pub async fn create_practice(&self, setup: &Value) -> Result<Value> {
+        self.create_practice_with_grant(setup, None).await
+    }
+
+    /// Create a practice lobby using a private tournament's unlock grant when required.
+    pub async fn create_practice_with_grant(
+        &self,
+        setup: &Value,
+        grant: Option<&str>,
+    ) -> Result<Value> {
+        let headers: Vec<_> = grant
+            .map(|v| ("x-ptf-tournament-grant", v))
+            .into_iter()
+            .collect();
         self.request(
             Method::POST,
             "practice-arenas".into(),
             Some(setup.clone()),
-            &[],
+            &headers,
         )
         .await
     }
@@ -748,9 +739,20 @@ impl PlayerClient {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum ResetOrder {
+    #[default]
+    Unpaired,
+    EventFirst,
+    SnapshotFirst,
+}
+
 /// Applies setup to the first lobby snapshot and signals readiness after its matching ACK.
 #[derive(Default)]
 pub struct LobbySetup {
+    expecting_config_frame: bool,
+    reported_ready: bool,
+    reset_order: ResetOrder,
     sequence: Option<u64>,
     ready_sequence: Option<u64>,
     ready: bool,
@@ -771,11 +773,44 @@ impl LobbySetup {
     ) -> std::result::Result<(), crate::Error> {
         use crate::protocol::{MatchPhase, ServerMessage};
         match &event.message {
-            ServerMessage::StateSnapshot(state) if state.phase != MatchPhase::Lobby => {
-                *self = Self::default();
+            ServerMessage::MatchConfig(config) => {
+                let ready = config
+                    .team_setup
+                    .get(&session.team_id)
+                    .is_some_and(|team| team.ready == Some(true));
+                if self.reported_ready && !ready {
+                    self.sequence = None;
+                    self.ready_sequence = None;
+                    self.ready = false;
+                }
+                self.reported_ready = ready;
+                self.expecting_config_frame = true;
             }
-            ServerMessage::StateSnapshot(state) if self.sequence.is_none() => {
-                self.sequence = Some(session.configure_team(build(state)).await?);
+            ServerMessage::GameEvent(event)
+                if event.kind == crate::protocol::GameEventKind::MatchReset =>
+            {
+                // Keep a setup sent by the new lobby frame if the hosted reset event arrived late.
+                if self.expecting_config_frame || self.reset_order != ResetOrder::SnapshotFirst {
+                    *self = Self {
+                        reset_order: ResetOrder::EventFirst,
+                        ..Default::default()
+                    };
+                } else {
+                    self.reset_order = ResetOrder::Unpaired;
+                }
+            }
+            ServerMessage::StateSnapshot(state) => {
+                self.expecting_config_frame = false;
+                if state.phase != MatchPhase::Lobby {
+                    *self = Self::default();
+                } else if self.sequence.is_none() {
+                    self.sequence = Some(session.configure_team(build(state)).await?);
+                    self.reset_order = if self.reset_order == ResetOrder::EventFirst {
+                        ResetOrder::Unpaired
+                    } else {
+                        ResetOrder::SnapshotFirst
+                    };
+                }
             }
             ServerMessage::Ack(ack) if self.sequence == Some(ack.acknowledged_sequence) => {
                 self.ready_sequence = Some(session.set_team_ready(true).await?);

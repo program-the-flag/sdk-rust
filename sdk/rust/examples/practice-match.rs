@@ -1,4 +1,4 @@
-//! Host a two-team match and play against the built-in CPU.
+//! Drive one runner in hosted Practice. Use host or join to play a multiplayer match.
 use program_the_flag_sdk::{player::PlayerClient, protocol::*};
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +31,7 @@ fn controls(state: &StateSnapshot, team: &str) -> Vec<UnitInput> {
     if unit.jailed {
         return vec![];
     }
+    // Set turn to 0.0 to drive straight on the next run.
     vec![UnitInput {
         unit_id: unit.id.clone(),
         forward: 0.5,
@@ -200,6 +201,7 @@ async fn play(
                 unit_id: unit.id.clone(),
                 name: Some("Scout".into()),
                 starting_position: None,
+                starting_rotation: None,
             })
             .into_iter()
             .collect(),
@@ -263,14 +265,14 @@ async fn main() -> Result<()> {
     player.on_capacity_retry(|wait| {
         eprintln!("Server is at capacity. Retrying in {}s.", wait.as_secs());
     });
-    let seconds: u64 = env::var("PTF_DEMO_SECONDS")
+    let seconds: u64 = env::var("PTF_MATCH_SECONDS")
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     let args: Vec<_> = env::args().skip(1).collect();
     let mode = args
         .iter()
         .find(|v| !v.starts_with("--"))
-        .map_or("host", String::as_str);
+        .map_or("practice", String::as_str);
     let guest = args.iter().any(|v| v == "--guest-link");
     let lobby_id = args
         .iter()
@@ -323,19 +325,24 @@ async fn main() -> Result<()> {
             _=interrupted => Ok(()),
         };
     }
-    let (arena, team) = match mode {
+    let arena = match mode {
         "host" => {
             let mut cfg: MatchConfig = serde_json::from_value(player.match_defaults().await?)?;
             cfg.teams[0].controller_type = ControllerType::External;
             cfg.teams[1].controller_type = ControllerType::Cpu;
-            (player.create_match(&json!({"config":cfg,"playerJoining":true,"access":{"visibility":"public"}})).await?,Some(cfg.teams[0].id.clone()))
+            player
+                .create_match(&json!({
+                    "config": cfg,
+                    "access": { "visibility": "public" },
+                    "claimTeam": { "teamId": cfg.teams[0].id, "name": "SDK Runners" }
+                }))
+                .await?
         }
-        "practice" => (
+        "practice" => {
             player
                 .create_practice(&json!({"mapId":"grass_field"}))
-                .await?,
-            None,
-        ),
+                .await?
+        }
         _ => return Err("Choose host, practice or join LOBBY_ID".into()),
     };
     let id = arena["matchId"]
@@ -343,10 +350,7 @@ async fn main() -> Result<()> {
         .or(arena["arenaId"].as_str())
         .ok_or("Missing arena ID")?;
     let result = tokio::select! {
-        result = async {
-            let grant = if let Some(team)=team {Some(player.join_match(id,&team,"SDK Runners",None).await?)}else{None};
-            play(&player,&origin,&arena,mode,grant.as_ref(),seconds,guest).await
-        } => result,
+        result = play(&player,&origin,&arena,mode,arena.get("playerTeam"),seconds,guest) => result,
         _ = interrupted => Ok(()),
     };
     if mode == "host" {

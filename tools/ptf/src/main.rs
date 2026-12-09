@@ -1,6 +1,7 @@
 mod app;
 mod bot;
 mod enter;
+mod local;
 mod profile;
 mod tui;
 
@@ -28,7 +29,9 @@ struct Options {
 #[derive(Subcommand)]
 enum Command {
     #[command(hide = true)]
-    DemoController,
+    PracticeExampleController,
+    /// Configure and play a browser-hosted match with local bot projects.
+    Local(local::Options),
     /// Register or resume your team and launch its controller.
     Enter(enter::Enter),
     /// Print the live hosted Practice summary as JSON.
@@ -68,9 +71,9 @@ enum BotCommand {
     },
 }
 
-struct Demo;
+struct PracticeExample;
 
-impl program_the_flag_sdk::runner::Strategy for Demo {
+impl program_the_flag_sdk::runner::Strategy for PracticeExample {
     fn inputs(
         &mut self,
         state: &program_the_flag_sdk::protocol::StateSnapshot,
@@ -104,8 +107,48 @@ async fn main() {
 }
 
 async fn run(options: Options) -> Result<()> {
-    if matches!(options.command, Some(Command::DemoController)) {
-        return program_the_flag_sdk::runner::run(Demo)
+    if let Some(Command::Local(local)) = options.command {
+        if local.bot.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        {
+            return tui::run_with_local(options.controller, Some(local)).await;
+        }
+        let origin = profile::Settings::load()?.current().server.clone();
+        let mut game = local::LocalMatch::new(&local, &origin).await?;
+        if local.attach.is_none() {
+            tui::open_url(&game.lobby_url)?;
+        }
+        let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+        let work = async {
+            game.wait_lobby().await?;
+            let journal = Journal::default();
+            let mut cursor = 0;
+            let mut teams = std::collections::BTreeSet::new();
+            for entry in &local.bot {
+                let (team, path) = entry
+                    .split_once('=')
+                    .ok_or_else(|| err("Use --bot TEAM=PATH"))?;
+                if !teams.insert(team) {
+                    return Err(err(format!("Duplicate team {team}")));
+                }
+                game.launch(team, std::path::Path::new(path), &mut cancel, &journal)
+                    .await?;
+            }
+            if let Some(url) = game.watch_url() {
+                println!("Watch {url}");
+            }
+            while !game.ended() {
+                game.poll(&journal)?;
+                for line in journal.since(&mut cursor) {
+                    eprintln!("{line}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        };
+        tokio::select! { result = work => return result, _ = interrupt()? => return Ok(()) }
+    }
+    if matches!(options.command, Some(Command::PracticeExampleController)) {
+        return program_the_flag_sdk::runner::run(PracticeExample)
             .await
             .map_err(|e| err(e.to_string()));
     }

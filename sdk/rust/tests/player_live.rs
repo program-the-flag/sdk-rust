@@ -23,9 +23,7 @@ async fn private_match(api: &PlayerClient) -> Result<(), Box<dyn Error>> {
     let other = PlayerClient::new(&env::var("PTF_SERVER_URL")?)?;
     other.login("rival@example.test", &password).await?;
     let arena = api
-        .create_match(
-            &json!({"access":{"visibility":"private","password":password},"playerJoining":true}),
-        )
+        .create_match(&json!({"access":{"visibility":"private","password":password}}))
         .await?;
     let id = arena["matchId"].as_str().unwrap();
     assert!(
@@ -69,7 +67,15 @@ async fn participates_via_sdk() -> Result<(), Box<dyn Error>> {
     api.login("rust@example.test", &env::var("PTF_TEST_PASSWORD")?)
         .await?;
     private_match(&api).await?;
-    let practice = api.create_practice(&json!({})).await?;
+    let maps = api.practice_maps().await?;
+    assert!(
+        maps.as_array()
+            .unwrap()
+            .iter()
+            .any(|map| map["id"] == "red_gulch" && map["name"] == "Red Gulch")
+    );
+    assert_eq!(api.practice_roster_size(None, None).await?, 8);
+    let practice = api.create_practice(&json!({"mapId":"red_gulch"})).await?;
     let arena_id = practice["arenaId"].as_str().unwrap();
     let mut host = api.host(&practice)?.connect().await?;
     let grant = api.rotate_practice_credential(arena_id).await?;
@@ -98,8 +104,16 @@ async fn participates_via_sdk() -> Result<(), Box<dyn Error>> {
     let grant = api
         .unlock_tournament(&id, &env::var("PTF_TEST_PASSWORD")?)
         .await?;
-    api.enter_event_with_grant(&id, "Rust team", grant["grant"].as_str())
+    let token = grant["grant"].as_str();
+    assert!(api.practice_roster_size(Some((&id, 0, 1)), token).await? > 0);
+    let arena = api
+        .create_practice_with_grant(
+            &json!({"preset":{"tournamentId":id,"stage":0,"side":1}}),
+            token,
+        )
         .await?;
+    api.end_practice(arena["arenaId"].as_str().unwrap()).await?;
+    api.enter_event_with_grant(&id, "Rust team", token).await?;
     let final_state = api
         .run_tournament(
             &id,

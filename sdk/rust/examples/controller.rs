@@ -9,12 +9,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if env::args().skip(1).any(|arg| arg == "--local-practice")
         || env::var("PTF_ROLE").as_deref() == Ok("local")
     {
-        let listener = program_the_flag_sdk::local_practice::Listener::for_origin(
-            &env::var("PTF_LOCAL_ORIGIN").unwrap_or_else(|_| "https://programtheflag.dev".into()),
-        )
-        .await?;
-        println!("Pairing code: {}", listener.code());
-        let client = Client::local_practice();
+        let origin =
+            env::var("PTF_LOCAL_ORIGIN").unwrap_or_else(|_| "https://programtheflag.dev".into());
+        let invite = env::var("PTF_LOCAL_INVITE")
+            .map_err(|_| "Open Local Practice and run the command shown for your team")?;
+        let listener =
+            program_the_flag_sdk::local_practice::Listener::invited(&origin, &invite).await?;
+        let client = Client::controller("", env::var("PTF_TEAM_ID")?, "");
+        println!("Listening for browser");
         let mut session = listener.accept(&client).await?;
         return play(&client, &mut session).await;
     }

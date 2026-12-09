@@ -47,8 +47,7 @@ async fn command(peer: &mut Peer) -> Value {
 
 async fn reply(peer: &mut Peer, kind: &str, tick: u64, payload: Value) {
     peer.send(Message::text(
-        json!({"protocolVersion":2,"sequence":1,"type":kind,"tick":tick,"payload":payload})
-            .to_string(),
+        json!({"sequence":1,"type":kind,"tick":tick,"payload":payload}).to_string(),
     ))
     .await
     .unwrap();
@@ -70,6 +69,74 @@ async fn join(peer: &mut Peer, team: Option<&str>) {
     assert_eq!(join["payload"]["teamId"], json!(team));
     assert_eq!(join["payload"]["credential"], "fixture");
     reply(peer, "welcome", 10, json!({"connectionId":"test","role":role,"teamId":team.unwrap_or("player"),"phase":"lobby"})).await;
+}
+
+#[tokio::test]
+async fn lobby_setup_survives_either_reset_delivery_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut peer = accept_async(tcp).await.unwrap();
+        join(&mut peer, Some("red")).await;
+        let snapshot =
+            |phase| json!({"phase":phase, "scores":[], "teams":[], "units":[], "flags":[]});
+        for snapshot_first in [true, false] {
+            let reset = json!({"eventId":1, "kind":"match_reset", "message":"match reset"});
+            reply(&mut peer, "state_snapshot", 8, snapshot("running")).await;
+            if !snapshot_first {
+                reply(&mut peer, "game_event", 0, reset.clone()).await;
+            }
+            reply(&mut peer, "state_snapshot", 0, snapshot("lobby")).await;
+            let setup = command(&mut peer).await;
+            assert_eq!(setup["type"], "configure_team");
+            if snapshot_first {
+                reply(&mut peer, "game_event", 0, reset).await;
+            }
+            reply(
+                &mut peer,
+                "ack",
+                0,
+                json!({"acknowledgedSequence":setup["sequence"]}),
+            )
+            .await;
+            let ready = command(&mut peer).await;
+            assert_eq!(ready["type"], "set_team_ready");
+            reply(
+                &mut peer,
+                "ack",
+                0,
+                json!({"acknowledgedSequence":ready["sequence"]}),
+            )
+            .await;
+        }
+        peer.close(None).await.unwrap();
+    };
+    let bot = async {
+        let mut session = Client::controller(url, "red", "fixture")
+            .connect()
+            .await
+            .unwrap();
+        let mut lobby = program_the_flag_sdk::player::LobbySetup::default();
+        let mut ready_count = 0;
+        while let Some(event) = session.next_event().await.unwrap() {
+            let was_ready = lobby.is_ready();
+            lobby
+                .apply(&mut session, &event, &mut |_| ConfigureTeamPayload {
+                    name: Some("Runners".into()),
+                    units: vec![],
+                })
+                .await
+                .unwrap();
+            if !was_ready && lobby.is_ready() {
+                ready_count += 1;
+            }
+        }
+        assert_eq!(ready_count, 2);
+    };
+    timeout(Duration::from_secs(8), async { tokio::join!(server, bot) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -154,7 +221,7 @@ async fn negotiates_events_and_sends_controller_commands() {
                 assert_eq!(req.headers()["cf-access-token"], "fixture-token");
                 assert_eq!(
                     req.headers()["sec-websocket-protocol"],
-                    "ptf-score-break-v2, ptf-score-break"
+                    "ptf-score-break-v2"
                 );
                 response.headers_mut().insert(
                     "sec-websocket-protocol",

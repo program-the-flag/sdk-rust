@@ -68,14 +68,14 @@ const CONNECTION_ENV: [&str; 5] = [
 ];
 
 impl Bot {
-    pub fn demo() -> Result<Self> {
+    pub fn practice_example() -> Result<Self> {
         let executable = std::env::current_exe()?;
         let root = executable
             .parent()
             .ok_or_else(|| err("Missing CLI directory"))?
             .to_owned();
         Ok(Self {
-            name: "Demo".into(),
+            name: "Practice example".into(),
             base: root.clone(),
             cwd: root,
             build: None,
@@ -84,7 +84,7 @@ impl Bot {
                     .into_os_string()
                     .into_string()
                     .map_err(|_| err("CLI path must be UTF-8"))?,
-                "demo-controller".into(),
+                "practice-example-controller".into(),
             ],
             runner_status: true,
         })
@@ -177,7 +177,10 @@ impl Bot {
         command.current_dir(&self.cwd).args(&args[1..]);
         // The account session is held by PlayerClient. Also strip inherited
         // connection parameters so build steps never receive them.
-        for key in CONNECTION_ENV {
+        for key in CONNECTION_ENV
+            .into_iter()
+            .chain(["PTF_LOCAL_INVITE", "PTF_LOCAL_ORIGIN"])
+        {
             command.env_remove(key);
         }
         command

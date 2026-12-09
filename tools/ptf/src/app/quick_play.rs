@@ -111,14 +111,16 @@ impl App {
         };
         player.controller_type = ControllerType::External;
         cpu.controller_type = ControllerType::Cpu;
-        let team_id = player.id.clone();
+        let claim = json!({"teamId": player.id, "name": self.settings.current().team});
         let arena = self
             .api
-            .create_match(&json!({"config":config, "access":{"visibility":"public"}}))
+            .create_match(
+                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":claim}),
+            )
             .await?;
         let id = string(&arena, "matchId")?.to_owned();
         let result = self
-            .start_quick_match(&arena, &id, &team_id, bot, manifest, cancel)
+            .start_quick_match(&arena, &id, bot, manifest, cancel)
             .await;
         if let Err(error) = result {
             if self
@@ -140,20 +142,13 @@ impl App {
         &mut self,
         arena: &Value,
         id: &str,
-        team_id: &str,
         bot: Bot,
         manifest: Option<std::path::PathBuf>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let grant = entries(&arena["controllerCredentials"])
-            .find(|grant| grant["teamId"] == team_id)
-            .ok_or_else(|| err("Missing controller credential for your team"))?;
-        let connection = self.connection(
-            arena,
-            grant,
-            "controller",
-            self.settings.current().team.clone(),
-        )?;
+        let grant = &arena["playerTeam"];
+        let connection =
+            self.connection(grant, grant, "controller", string(grant, "name")?.into())?;
         self.launch(
             bot,
             manifest,

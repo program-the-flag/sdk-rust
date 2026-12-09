@@ -2,6 +2,11 @@ use super::*;
 
 impl App {
     pub async fn view(&mut self) -> View {
+        self.refresh_events().await;
+        self.cached_view().await
+    }
+
+    pub async fn cached_view(&mut self) -> View {
         let (mut items, mut details) = (Vec::new(), Vec::new());
         if let Err(error) = self.page_items(&mut items, &mut details).await {
             if self.account_expired(error.as_ref()) {
@@ -22,15 +27,27 @@ impl App {
         View {
             prompt: self.prompt.take(),
             page: self.page.clone(),
-            header: format!(
-                "{}  |  {}  |  {}",
-                self.settings.active,
-                self.api.origin(),
-                account
-            ),
+            header: if self.page == Page::Local {
+                "Local Practice · Browser-hosted match".into()
+            } else {
+                format!(
+                    "{}  |  {}  |  {}",
+                    self.settings.active,
+                    self.api.origin(),
+                    account
+                )
+            },
             details,
             items,
-            watch_url: self.watch_url.clone(),
+            watch_url: if self.event_page_id().is_some()
+                || (self.page == Page::Logs && self.followed_event().is_some())
+            {
+                None
+            } else if self.page == Page::Local {
+                self.local.as_ref().and_then(|l| l.watch_url())
+            } else {
+                self.watch_url.clone()
+            },
         }
     }
 
@@ -50,11 +67,15 @@ impl App {
         if self.manifest().is_ok() {
             items.push(practice);
         }
-        items.push(Item::new("Run demo bot", Action::Demo));
+        items.push(Item::new(
+            "Run practice example",
+            Action::LaunchPractice(PracticeField::Scripted, true),
+        ));
         items.push(Item::new("My bots", Action::Open(Page::Bots)));
         if self.manifest().is_err() {
             items.push(Item::new("Run my bot in Practice", Action::Practice));
         }
+        items.push(Item::new("Local Practice", Action::Local));
         items.push(Item::find_lobby());
         if self.signed_in {
             items.push(Item::new("Logout", Action::Logout).confirm());
@@ -127,9 +148,123 @@ impl App {
                 );
                 self.bot_items(items);
             }
+            Page::Local => {
+                if let Some(local) = &self.local {
+                    let state = local.lobby.borrow();
+                    if state.teams.is_empty() {
+                        details.push("Waiting for the Local Practice browser tab…".into());
+                    } else {
+                        details.push(format!("Local match · {}", state.phase));
+                        items.push(Item::new("Watch in browser", Action::LocalWatch));
+                    }
+                    if let Some(error) = &state.error {
+                        details.push(error.clone());
+                    }
+                    for team in &state.teams {
+                        let status = if team.cpu {
+                            "CPU"
+                        } else if team.ready {
+                            "Ready"
+                        } else if team.connected {
+                            "Connected"
+                        } else {
+                            "Open"
+                        };
+                        details.push(format!("{} ({}) · {status}", team.name, team.id));
+                        if team.cpu {
+                            continue;
+                        }
+                        if local.running(&team.id) {
+                            items.push(Item::new(
+                                format!("Restart {}", team.name),
+                                Action::LocalRestart(team.id.clone()),
+                            ));
+                            items.push(Item::new(
+                                format!("Stop {}", team.name),
+                                Action::LocalStop(team.id.clone()),
+                            ));
+                        } else if !team.connected {
+                            let path = local
+                                .projects
+                                .get(&team.id)
+                                .map(|p| p.as_path())
+                                .or_else(|| self.manifest().ok());
+                            items.push(
+                                Item::new(
+                                    format!("Assign bot to {}", team.name),
+                                    Action::LocalLaunch(team.id.clone()),
+                                )
+                                .fields([field(
+                                    "Starter controller or bot.toml",
+                                    path.map(|p| p.display().to_string()).unwrap_or_default(),
+                                )]),
+                            );
+                        }
+                    }
+                    items.push(
+                        Item::new("Stop terminal-managed bots and detach", Action::LocalEnd)
+                            .confirm(),
+                    );
+                } else {
+                    details.push("Local session closed.".into());
+                    items.push(Item::new("Open Local Practice", Action::Local));
+                }
+            }
+            Page::PracticeFields => {
+                items.push(Item::new(
+                    "Scripted training course",
+                    Action::Open(Page::PracticeSetup(PracticeField::Scripted)),
+                ));
+                items.push(Item::new(
+                    "Choose a released tournament stage",
+                    Action::ListEvents(false, 0),
+                ));
+                let maps = self.api.practice_maps().await?;
+                for map in entries(&maps) {
+                    let id = string(map, "id")?.to_owned();
+                    let name = string(map, "name")?.to_owned();
+                    items.push(Item::new(
+                        name.clone(),
+                        Action::Open(Page::PracticeSetup(PracticeField::Builtin { id, name })),
+                    ));
+                }
+            }
+            Page::PracticeSetup(field) => {
+                details.push(format!("Online Practice · {}", field.label()));
+                items.push(Item::new(
+                    "Choose a course, field or tournament stage",
+                    Action::Open(Page::PracticeFields),
+                ));
+                let preset = field.preset();
+                let grant = preset.and_then(|(id, _, _)| self.event_grants.get(id));
+                let size = self
+                    .api
+                    .practice_roster_size(preset, grant.map(|v| v.as_str()))
+                    .await?;
+                details.push(format!("{size} runners per team"));
+                if let Some(label) = self.selected_bot_label() {
+                    details.push(label);
+                }
+                items.insert(
+                    0,
+                    Item::new(
+                        if self.manifest().is_ok() {
+                            "Start with my bot"
+                        } else {
+                            "Select my bot and start"
+                        },
+                        Action::LaunchPractice(field.clone(), false),
+                    ),
+                );
+                items.push(Item::new(
+                    "Start with example bot",
+                    Action::LaunchPractice(field.clone(), true),
+                ));
+            }
             Page::Practice => {
+                items.push(Item::new("Local Practice", Action::Local));
                 if self.active.as_ref().is_none_or(|bot| bot.process.is_none()) {
-                    items.push(Item::new("Practice with this bot", Action::Practice));
+                    items.push(Item::new("Set up Online Practice", Action::Practice));
                 }
                 for arena in entries(&self.api.owned_arenas().await?)
                     .filter(|arena| arena["kind"] == "practice")
@@ -142,8 +277,8 @@ impl App {
                     );
                     if let Some(bot) = active {
                         items.insert(0, watch);
-                        if self.is_demo_arena(&id) {
-                            details.push("Demo bot".into());
+                        if self.is_example_arena(&id) {
+                            details.push("Practice example bot".into());
                             if let Some(label) = self.selected_bot_label() {
                                 details.push(label);
                                 if self.starter.is_some() {
@@ -330,7 +465,7 @@ impl App {
                     secret("Private password"),
                 ]));
                 if let Ok(event) = self.api.owned_tournament().await
-                    && let Some(id) = event["id"].as_str().or(event["tournament"]["id"].as_str())
+                    && let Some(id) = event["id"].as_str()
                 {
                     items.push(Item::new(
                         format!("Manage hosted tournament · {id}"),
@@ -376,82 +511,44 @@ impl App {
                     );
                 }
             }
-            Page::Tournament(id) => {
-                items.push(Item::new(
-                    "Back to tournaments",
-                    Action::ListEvents(self.event_page.0, self.event_page.1),
-                ));
-                let grant = self.event_grants.get(id).map(|grant| grant.as_str());
-                let event = match self.api.tournament(id, grant).await {
-                    Ok(event) => event,
-                    Err(PlayerError::Api {
-                        status: 401 | 403,
-                        ref code,
-                        ..
-                    }) if code != "authentication_required" => {
-                        items.push(
-                            Item::new("Unlock private tournament", Action::Unlock(id.clone()))
-                                .fields([secret("Tournament password")]),
-                        );
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                details.push(format!("{}  ·  {id}", value(&event, "title")));
-                let tournament = &event["tournament"];
-                if let Some(champion) = tournament["champion"].as_str() {
-                    details.push(format!("Champion  {champion}"));
-                }
-                if event["myTeam"].is_object() {
-                    details.push(format!("Your team  {}", value(&event["myTeam"], "name")));
-                    if let Ok(participation) = self.api.participation(id).await {
-                        let status = value(&participation, "status");
-                        details.push(format!("Participation  {status}"));
-                        for result in entries(&participation["results"]).rev().take(4) {
-                            let sides = entries(&result["teams"])
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" vs ");
-                            let winner = result["winner"].as_str().unwrap_or("undecided");
-                            details.push(format!("{sides}  ·  {winner}  {}", result["scores"]));
-                        }
-                        if let Some(match_id) = participation["matchId"].as_str() {
-                            items.push(Item::new(
-                                format!("Watch your fixture · {match_id}"),
-                                Action::EventWatch(id.clone()),
-                            ));
-                        }
-                        if !matches!(status, "eliminated" | "complete") {
-                            items.push(Item::new(
-                                "Follow tournament with selected bot",
-                                Action::Follow(id.clone(), false),
-                            ));
-                            items.push(
-                                Item::new(
-                                    "Replace lost credential and launch",
-                                    Action::Follow(id.clone(), true),
-                                )
-                                .confirm(),
-                            );
-                        }
-                    }
-                    items.push(Item::new(
-                        "Check participation",
-                        Action::EventStatus(id.clone()),
-                    ));
-                } else if tournament["event"]["registrationOpen"] == true {
-                    items.push(
-                        Item::new("Register your team", Action::Register(id.clone()))
-                            .fields([team()]),
-                    );
-                }
-                if event["isOwner"] == true && tournament["archivedAtUnixSeconds"].is_null() {
-                    self.event_items(id, &event, items);
+            Page::Tournament(id) | Page::Fixtures(id) | Page::Fixture(id, ..) => {
+                self.tournament_menu(id, details, items);
+            }
+            Page::Logs => {
+                self.bot_items(items);
+                if let Some(id) = self.followed_event() {
+                    self.event_log_items(id, details, items);
                 }
             }
-            Page::Logs => self.bot_items(items),
         }
         Ok(())
+    }
+
+    pub(super) fn practice_stage_items(id: &str, event: &Value, items: &mut Vec<Item>) {
+        let released = event["releasedStages"].as_u64().unwrap_or(0) as usize;
+        for (stage, entry) in entries(&event["tournament"]["config"]["stages"])
+            .take(released)
+            .enumerate()
+        {
+            let name = format!(
+                "{} · Stage {} · {}",
+                value(event, "title"),
+                stage + 1,
+                value(entry, "name")
+            );
+            for side in 0..2 {
+                let field = PracticeField::Tournament {
+                    id: id.into(),
+                    stage,
+                    side,
+                    name: name.clone(),
+                };
+                items.push(Item::new(
+                    format!("Practice {}", field.label()),
+                    Action::Open(Page::PracticeSetup(field)),
+                ));
+            }
+        }
     }
 
     fn bot_items(&self, items: &mut Vec<Item>) {
@@ -462,12 +559,6 @@ impl App {
             items.push(Item::new("Rebuild and restart bot", Action::Restart));
             if matches!(bot.target, Target::Match { .. }) {
                 items.push(Item::new("Leave reserved team", Action::Leave).confirm());
-            }
-            if let Target::Tournament(id) = &bot.target {
-                items.push(Item::new(
-                    "Watch current tournament fixture",
-                    Action::EventWatch(id.clone()),
-                ));
             }
         }
     }
@@ -496,63 +587,5 @@ impl App {
             }
         }
         items.push(Item::new("Detach host console", Action::Detach));
-    }
-
-    fn event_items(&self, id: &str, event: &Value, items: &mut Vec<Item>) {
-        let tournament = &event["tournament"];
-        let mut push = |label: &str, command: EventCommand, confirm: bool| {
-            let mut item = Item::new(label, Action::ManageEvent(id.into(), command));
-            item.confirm = confirm;
-            items.push(item);
-        };
-        if tournament["event"]["registrationOpen"] == true {
-            push("Lock registration", EventCommand::Lock, true);
-        }
-        if let Some(stage) = event["activeWave"]["stage"].as_u64().map(|n| n as usize)
-            && let Some(fixture) = entries(&event["activeWave"]["fixtures"])
-                .find_map(Value::as_u64)
-                .map(|n| n as usize)
-        {
-            push(
-                "Prepare current wave",
-                EventCommand::Prepare(stage, fixture),
-                false,
-            );
-            push(
-                "Start current wave",
-                EventCommand::Start(stage, fixture),
-                false,
-            );
-            for index in entries(&event["activeWave"]["fixtures"]).filter_map(Value::as_u64) {
-                push(
-                    &format!("Retry fixture {}", index + 1),
-                    EventCommand::Retry(stage, index as usize),
-                    true,
-                );
-            }
-        }
-        if let Some(stage) = tournament["event"]["pendingStage"]
-            .as_u64()
-            .map(|n| n as usize)
-        {
-            push(
-                &format!("Advance to stage {}", stage + 1),
-                EventCommand::Advance(stage),
-                true,
-            );
-        }
-        push("End and archive tournament", EventCommand::End, true);
-        for fixture in entries(&event["liveFixtures"]) {
-            if let (Some(stage), Some(index)) =
-                (fixture["stage"].as_u64(), fixture["index"].as_u64())
-                && let Some(id) =
-                    tournament["rounds"][stage as usize][index as usize]["matchId"].as_str()
-            {
-                items.push(Item::new(
-                    format!("Watch fixture {}-{}", stage + 1, index + 1),
-                    Action::Watch(id.into()),
-                ));
-            }
-        }
     }
 }

@@ -30,6 +30,8 @@ enum Request {
 
 enum Update {
     PracticeReady(String),
+    LocalView(Box<View>),
+    EventView(Box<View>),
     MatchDetails(String, Vec<String>),
     View(Box<View>, String),
     Activity(String),
@@ -109,8 +111,18 @@ struct Ui {
 }
 
 pub async fn run(starter: Option<std::path::PathBuf>) -> Result<()> {
+    run_with_local(starter, None).await
+}
+
+pub async fn run_with_local(
+    starter: Option<std::path::PathBuf>,
+    local: Option<crate::local::Options>,
+) -> Result<()> {
     let journal = Journal::default();
-    let app = App::new(journal.clone(), starter)?;
+    let mut app = App::new(journal.clone(), starter)?;
+    if let Some(options) = local {
+        app.open_local(options).await?;
+    }
     let mut terminal = ratatui::try_init()?;
     let _guard = TerminalGuard;
     execute!(stdout(), EnableBracketedPaste)?;
@@ -153,6 +165,14 @@ pub async fn run(starter: Option<std::path::PathBuf>) -> Result<()> {
                         ui.log_offset = 0;
                     }
                     ui.clamp_selection();
+                }
+                Update::EventView(view) => {
+                    if ui.view.page == view.page && !ui.busy {
+                        ui.update_event_view(*view);
+                    }
+                }
+                Update::LocalView(view) => {
+                    if ui.view.page == Page::Local { ui.view = *view; ui.clamp_selection(); }
                 }
                 Update::MatchDetails(id, details) => {
                     if ui.view.page == Page::RunningMatch(id) {
@@ -221,6 +241,8 @@ async fn worker(
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     let mut activity = String::new();
     let mut previous_match = None;
+    let mut last_event_refresh = tokio::time::Instant::now();
+    let mut runner_state = app.journal.status();
     loop {
         tokio::select! {
             request = rx.recv() => {
@@ -241,8 +263,10 @@ async fn worker(
                     error.to_string()
                 });
                 if tx.send(Update::View(Box::new(app.view().await), notice)).await.is_err() { break; }
+                last_event_refresh = tokio::time::Instant::now();
             }
             _ = interval.tick() => {
+                if app.poll_local().unwrap_or(false) && tx.send(Update::LocalView(Box::new(app.view().await))).await.is_err() { break; }
                 let notice = match app.tick().await {
                     Ok(notice) => notice,
                     Err(error) => {
@@ -252,11 +276,26 @@ async fn worker(
                         } else { Some(error.to_string()) }
                     },
                 };
+                let process_changed = notice.is_some();
                 if let Some(notice) = notice {
                     app.journal.log(notice.clone());
                     if tx.send(Update::Notice(notice)).await.is_err() { break; }
                 }
                 if let Some(id) = app.take_ready_practice() && tx.send(Update::PracticeReady(id)).await.is_err() { break; }
+                let state = app.journal.status();
+                if app.tracks_event() && (last_event_refresh.elapsed() >= Duration::from_secs(5) || runner_state != state || process_changed) {
+                    let visible = app.shows_event();
+                    app.refresh_events().await;
+                    if visible || !app.tracks_event() {
+                        let view = app.cached_view().await;
+                        let update = if view.prompt.is_some() {
+                            Update::View(Box::new(view), "Sign in to continue".into())
+                        } else { Update::EventView(Box::new(view)) };
+                        if tx.send(update).await.is_err() { break; }
+                    }
+                    last_event_refresh = tokio::time::Instant::now();
+                }
+                runner_state = state;
                 let current_match = app.running_match().map(|(id, details)| (id.to_owned(), details));
                 if current_match != previous_match {
                     if let Some((id, details)) = &current_match
@@ -275,6 +314,18 @@ async fn worker(
 }
 
 impl Ui {
+    fn update_event_view(&mut self, view: View) {
+        let selection = self
+            .selection
+            .selected()
+            .and_then(|i| self.view.items.get(i))
+            .and_then(|old| view.items.iter().position(|item| item.action == old.action))
+            .unwrap_or(0);
+        self.view = view;
+        self.selection.select(Some(selection));
+        self.clamp_selection();
+    }
+
     fn send(&mut self, request: Request, tx: &mpsc::Sender<Request>, cancel: &watch::Sender<bool>) {
         let _ = cancel.send(false);
         if tx.try_send(request).is_ok() {
@@ -374,6 +425,16 @@ impl Ui {
             KeyCode::PageDown => self.log_offset = self.log_offset.saturating_sub(10),
             KeyCode::Char('r') => self.send(Request::Refresh, tx, cancel),
             KeyCode::Char('o') => {
+                if let Some(item) = self
+                    .view
+                    .items
+                    .iter()
+                    .find(|item| matches!(item.action, Action::EventWatch(..)))
+                    .cloned()
+                {
+                    self.send(Request::Select(item), tx, cancel);
+                    return;
+                }
                 self.notice = match self.view.watch_url.as_deref().map(open_url) {
                     Some(Ok(())) => "Opened the watch link".into(),
                     Some(Err(error)) => format!("Open the displayed URL in your browser. {error}"),
@@ -583,6 +644,46 @@ pub(super) fn open_url(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tournament_refresh_retains_typing_and_selection_when_scores_change() {
+        let fixture = Item {
+            label: "Semifinal 2 · Terns 0 vs Lynx 0".into(),
+            action: Action::Open(Page::Fixture("cup".into(), 2, 1)),
+            fields: vec![],
+            confirm: false,
+        };
+        let mut view = View {
+            prompt: None,
+            page: Page::Fixtures("cup".into()),
+            header: String::new(),
+            details: vec![],
+            items: vec![fixture.clone()],
+            watch_url: None,
+        };
+        let mut form = Form::new(Item::auth(false, ""));
+        form.type_text("player@example.org");
+        let mut ui = Ui {
+            view: view.clone(),
+            selection: ListState::default().with_selected(Some(0)),
+            form: Some(form),
+            busy: false,
+            notice: String::new(),
+            activity: String::new(),
+            log_offset: 0,
+        };
+        view.items[0].label = "Semifinal 2 · Terns 1 vs Lynx 2".into();
+        view.items.insert(0, Item::open(Page::Tournaments));
+        ui.update_event_view(view.clone());
+        assert_eq!(ui.selection.selected(), Some(1));
+        assert_eq!(
+            ui.form.as_ref().unwrap().input.as_str(),
+            "player@example.org"
+        );
+        view.items.pop();
+        ui.update_event_view(view);
+        assert_eq!(ui.selection.selected(), Some(0));
+    }
+
     #[test]
     fn tab_shortcuts_and_arrow_wraparound() {
         let (tx, mut requests) = mpsc::channel(1);
