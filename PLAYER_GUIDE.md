@@ -8,7 +8,7 @@ Start in the [Demo chapter](https://programtheflag.dev/how-to-play.html#demo). P
 
 The Node and Java SDKs include the terminal launcher for Linux x64, Windows x64, and macOS on Intel or Apple silicon. On **Linux ARM64**, clone the [Rust SDK](https://github.com/program-the-flag/sdk-rust) and run `cargo run --bin ptf` from that checkout with Rust 1.99.1 or newer. To play with a Node or Java bot, also prepare its SDK checkout (Node.js 22+ and `npm ci`, or JDK 21).
 
-On platforms with a bundled launcher, open the terminal with `npm run play` (Node, after `npm ci`) or `./gradlew play` (Java). Rust users run `cargo run --bin ptf`. Choose **Local Practice**. In the browser, select `grass_field`, two runners per team, Red Foxes external and Blue Otters CPU, then apply settings. In the terminal choose **Assign bot to Red Foxes**. Accept the suggested controller, or enter the absolute path to `bot/controller.mjs` or `bot/Controller.java` from your Node or Java checkout. Click **Start match** in the browser once the team is ready.
+On platforms with a bundled launcher, open the terminal with `npm run play` (Node, after `npm ci`) or `./gradlew play` (Java). Rust users run `cargo run --bin ptf`. Choose **Local Practice**. In the browser, select `grass_field`, two runners per team, Team 1 external and Team 2 CPU, then apply settings. In the terminal choose **Assign bot to …** for the external team. Accept the suggested controller, or enter the absolute path to `bot/controller.mjs` or `bot/Controller.java` from your Node or Java checkout. Click **Start match** in the browser once the team is ready.
 
 Watch North and South run toward the flag. The carrier stops and turns before heading home. Follow [Build your bot with the SDK](https://programtheflag.dev/how-to-play.html#bot) to edit the same controller and turn while running.
 
@@ -16,7 +16,7 @@ Watch North and South run toward the flag. The carrier stops and turns before he
 
 Watch the starter pick up the flag in Local Practice. It brakes before turning home. Save your edit, reset the match on the same field, restart your controller, and play again. Watch whether the carrier keeps moving as it turns.
 
-If you used the team’s **Connect bot** command directly, choose **Reset match**, then **Disconnect bot**. Stop the old process. Copy the current command under **Connect bot**, run it in your edited checkout, click **Connect** in the browser, and wait for **Ready** before starting. In a terminal-managed match, use **Restart Red Foxes** in the terminal.
+If you used the team’s **Connect bot** command directly, choose **Reset match**, then **Disconnect bot**. Stop the old process. Copy the current command under **Connect bot**, run it in your edited checkout, click **Connect** in the browser, and wait for **Ready** before starting. In a terminal-managed match, use **Restart …** in the terminal.
 
 On **Obstacle Course**, steer a free runner around a wall and across midfield. On **Grass Field**, bring an opposing flag into your territory. Watch the midfield crossing on the field. For a capture, look in the practice feed for the scoring team and flag, then check the scoreboard. For hints, see **Build your bot with the SDK**. Jailing the opposing roster earns a different point.
 
@@ -41,7 +41,9 @@ Run these commands from the standalone SDK checkout. For a local game, set `PTF_
 | Java | `./gradlew installDist` | `./gradlew practice-match` | `build/install/ptf-practice-match/bin/ptf-practice-match host` | `build/install/ptf-practice-match/bin/ptf-practice-match join LOBBY_ID` |
 | Rust | `cargo fetch --locked` | `cargo run --locked -p program-the-flag-sdk --example practice-match` | `cargo run --locked -p program-the-flag-sdk --example practice-match -- host` | `cargo run --locked -p program-the-flag-sdk --example practice-match -- join LOBBY_ID` |
 
-Use the full lobby ID or the unique eight-character ID shown in Games. The join command reserves an available external team, signals ready, and waits for the host. For a new match, rerun with its ID. Set `PTF_MATCH_PASSWORD` if required. If already reserved, copy the launch command from **Games → Connect your bot**. Use `--replace` only when you intend to revoke the existing key and disconnect its bot.
+Joining assigns the first available external team. Supply a team name or use the default, such as **Name 482731**. Your bot receives the assigned ID in its controller grant.
+
+Use the full lobby ID or the unique eight-character ID shown in Games. The join command reserves an available external team, signals ready, and waits for the host. For a new match, rerun with its ID. Set `PTF_TEAM_NAME` for a custom team name and `PTF_MATCH_PASSWORD` if required. If already reserved, copy the launch command from **Games → Connect your bot**. Use `--replace` only when you intend to revoke the existing key and disconnect its bot.
 
 Open **Watch your match** or **Watch practice** in your browser with the same account. You can reopen that URL while the arena is live. For a guest, choose **Create a guest link** in the match console, or add `--guest-link` when launching a match. Each guest link admits one viewer. Keep the controller running. Ctrl+C releases arenas created by this command. A timed run uses `PTF_MATCH_SECONDS`.
 
@@ -58,8 +60,8 @@ const api = new PlayerClient();
 await api.login(email, password);
 const [game] = await api.joinableMatches();
 if (!game) throw new Error("No match has open teams");
-const {teamId} = game.playerJoining.openTeams[0];
-const reservation = await api.joinMatch(game.gameId, teamId, "Runners", matchPassword);
+const reservation = await api.joinMatch(game.gameId, { name: "Runners", password: matchPassword });
+const { teamId } = reservation;
 const bot = api.controller(reservation);
 bot.lobbySetup = state => ({
   name: "Runners",
@@ -76,7 +78,7 @@ bot.onSnapshot = state => {
 await bot.connect();
 ```
 
-Pass the private match password when required. Refresh the game list if another player takes the slot. To recover a reservation, read `playerJoining.ownTeam.claimId` from `listGames()` and call `resumeTeam`. This returns a new claim ID and controller credential. Use the new claim ID for subsequent operations. Use the original credential to reconnect a disconnected bot when you still have it. Use `leaveTeam` to release a lobby reservation.
+Pass the private match password when required. Refresh the game list if the lobby fills up. To recover a reservation, read `playerJoining.ownTeam.claimId` from `listGames()` and call `resumeTeam`. This returns a new claim ID and controller credential. Use the new claim ID for subsequent operations. Use the original credential to reconnect a disconnected bot when you still have it. Use `leaveTeam` to release a lobby reservation.
 
 Java exposes the same operations with Jackson `JsonNode` results. Rust uses snake_case methods, async network operations, and `serde_json::Value` for HTTP payloads. Both have typed controller snapshots, inputs, and team setup. The Practice Match example in each SDK shows account sign-in, team setup, movement, and arena cleanup. Its host mode adds a CPU opponent and a live score.
 

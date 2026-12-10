@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let client = Client::controller("", env::var("PTF_TEAM_ID")?, "");
         println!("Listening for browser");
         let mut session = listener.accept(&client).await?;
-        return play(&client, &mut session).await;
+        return play(&mut session).await;
     }
     let url = env::var("PTF_URL")?;
     let credential = env::var("PTF_CREDENTIAL")?;
@@ -26,16 +26,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = if env::var("PTF_ROLE").as_deref() == Ok("practice") {
         Client::practice(url, credential)
     } else {
-        Client::controller(
-            url,
-            env::var("PTF_TEAM_ID").unwrap_or_else(|_| "red".into()),
-            credential,
-        )
+        Client::controller(url, env::var("PTF_TEAM_ID")?, credential)
     };
     loop {
         match client.connect().await {
             Ok(mut session) => {
-                if let Err(error) = play(&client, &mut session).await {
+                if let Err(error) = play(&mut session).await {
                     if !tournament {
                         return Err(error);
                     }
@@ -53,10 +49,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-async fn play(
-    client: &Client,
-    session: &mut program_the_flag_sdk::Session,
-) -> Result<(), Box<dyn Error>> {
+async fn play(session: &mut program_the_flag_sdk::Session) -> Result<(), Box<dyn Error>> {
     let mut ready_sent = false;
     let mut interval = std::time::Duration::from_millis(100);
     let mut next_input = tokio::time::Instant::now();
@@ -84,7 +77,7 @@ async fn play(
                 let inputs = state
                     .units
                     .into_iter()
-                    .find(|unit| unit.team_id == client.team_id())
+                    .find(|unit| unit.team_id == session.team_id())
                     .filter(|unit| !unit.jailed)
                     .into_iter()
                     .map(|unit| UnitInput {

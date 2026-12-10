@@ -269,10 +269,14 @@ impl Client {
                         ServerMessage::Welcome(welcome)
                             if !welcome.connection_id.is_empty()
                                 && welcome.role == self.join.role
-                                && welcome.team_id.as_deref()
-                                    == (self.join.role != SessionRole::Host)
-                                        .then(|| self.team_id()) =>
+                                && match self.join.role {
+                                    SessionRole::Practice => {
+                                        welcome.team_id.as_ref().is_some_and(|id| !id.is_empty())
+                                    }
+                                    _ => welcome.team_id == self.join.team_id,
+                                } =>
                         {
+                            session.team_id = welcome.team_id.unwrap_or_default();
                             session.tick = envelope.tick;
                             if welcome.connection_metrics == Some(true)
                                 && self.join.role == SessionRole::Controller
@@ -318,6 +322,10 @@ pub struct Session {
 }
 
 impl Session {
+    /// Team assigned in the server welcome.
+    pub fn team_id(&self) -> &str {
+        &self.team_id
+    }
     /// As host, apply a complete match configuration in the lobby. Fetch the defaults before editing
     /// field, teams, roster or timing.
     /// Returns the sent sequence. Read the subsequent acknowledgment or rejection with [`Self::next_event`].

@@ -419,15 +419,12 @@ impl App {
                     if joining["phase"] != "lobby" || joining["ownTeam"].is_object() {
                         continue;
                     }
-                    for team_info in entries(&joining["openTeams"]) {
-                        let team_id = string(team_info, "teamId")?.into();
+                    if entries(&joining["openTeams"]).len() > 0 {
                         let private = game["joinPath"].is_string();
                         let lock = if private { " · password required" } else { "" };
-                        let mut join = Item::new(
-                            format!("Join {} · {id}{lock}", value(team_info, "name")),
-                            Action::Join(id.clone(), team_id),
-                        );
-                        join.fields.push(team());
+                        let mut join =
+                            Item::new(format!("Join match · {id}{lock}"), Action::Join(id.clone()));
+                        join.fields.push(field("Team name (optional)", ""));
                         if private {
                             join.fields.push(secret("Match password"));
                         }

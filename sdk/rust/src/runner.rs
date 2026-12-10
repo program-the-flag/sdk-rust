@@ -60,10 +60,13 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
     } else {
         Client::controller(url, env::var("PTF_TEAM_ID")?, credential)
     };
+    let requested_name = env::var("PTF_TEAM_NAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
     let mut context = Context {
         config: None,
         team_id: client.team_id().into(),
-        team_name: env::var("PTF_TEAM_NAME").unwrap_or_else(|_| "Player".into()),
+        team_name: requested_name.clone().unwrap_or_default(),
     };
     let mut retry = 0;
     loop {
@@ -95,6 +98,7 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
             }
             Err(error) => return Err(error.into()),
         };
+        context.team_id = session.team_id().into();
         context.config = None;
         status("connected");
         let mut lobby = LobbySetup::default();
@@ -122,6 +126,17 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                             .tick_rate_hz
                             .div_ceil(config.max_input_rate_hz.max(1)),
                     );
+                    if requested_name.is_none()
+                        && let Some(team) =
+                            config.teams.iter().find(|team| team.id == context.team_id)
+                    {
+                        context.team_name = config
+                            .team_setup
+                            .get(&team.id)
+                            .and_then(|setup| setup.name.as_ref())
+                            .unwrap_or(&team.name)
+                            .clone();
+                    }
                     context.config = Some(config);
                 }
                 ServerMessage::StateSnapshot(state) if state.phase != MatchPhase::Running => {

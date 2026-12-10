@@ -262,7 +262,7 @@ async fn run(options: Options) -> Result<()> {
                     env_required("PTF_TEAM_ID")?
                 },
                 role,
-                team_name: std::env::var("PTF_TEAM_NAME").unwrap_or_else(|_| "Player".into()),
+                team_name: std::env::var("PTF_TEAM_NAME").unwrap_or_default(),
             }
         };
         let mut process = bot.start(&connection, &journal)?;

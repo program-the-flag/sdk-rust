@@ -23,9 +23,14 @@ async fn private_match(api: &PlayerClient) -> Result<(), Box<dyn Error>> {
     let other = PlayerClient::new(&env::var("PTF_SERVER_URL")?)?;
     other.login("rival@example.test", &password).await?;
     let arena = api
-        .create_match(&json!({"access":{"visibility":"private","password":password}}))
+        .create_match(&json!({"access":{"visibility":"private","password":password},"claimTeam":{"name":"   "}}))
         .await?;
     let id = arena["matchId"].as_str().unwrap();
+    let host_grant = &arena["playerTeam"];
+    assert_eq!(
+        host_grant["name"],
+        format!("Name {}", host_grant["teamId"].as_str().unwrap())
+    );
     assert!(
         other
             .joinable_matches()
@@ -33,9 +38,11 @@ async fn private_match(api: &PlayerClient) -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|game| game["gameId"] == id)
     );
-    let claim = other.join_match(id, "red", "Red", Some(&password)).await?;
+    let claim = other.join_match(id, Some("Red"), Some(&password)).await?;
+    assert_eq!(claim["name"], "Red");
+    assert_ne!(claim["teamId"], host_grant["teamId"]);
     assert!(matches!(
-        api.join_match(id, "red", "Late", Some(&password)).await,
+        other.join_match(id, Some("Late"), Some(&password)).await,
         Err(program_the_flag_sdk::player::PlayerError::Api { status: 409, .. })
     ));
     let grant = other

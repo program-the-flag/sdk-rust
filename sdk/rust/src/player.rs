@@ -243,8 +243,7 @@ impl PlayerClient {
             credential,
         ))
     }
-    /// List match lobbies with available reservations. Choose a gameId and a teamId from
-    /// playerJoining.openTeams before joining.
+    /// List match lobbies with available reservations. Pass the selected gameId to `join_match`.
     pub async fn joinable_matches(&self) -> Result<Vec<Value>> {
         let games = self.list_games().await?;
         Ok(games
@@ -322,8 +321,9 @@ impl PlayerClient {
         self.request(Method::GET, "matches/default-config".into(), None, &[])
             .await
     }
-    /// Host a match with explicit access and optional configuration. Include `claimTeam` with
-    /// `teamId` and `name` to reserve a team for this account and receive its `playerTeam` grant.
+    /// Host a match with explicit access and optional configuration. To reserve a team for this account,
+    /// include `"claimTeam": {}` or `"claimTeam": {"name": "Owls"}`. The returned `playerTeam`
+    /// grant contains the assigned teamId.
     pub async fn create_match(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "matches".into(), Some(setup.clone()), &[])
             .await
@@ -334,19 +334,18 @@ impl PlayerClient {
         self.request(Method::DELETE, format!("matches/{}", seg(id)?), None, &[])
             .await
     }
-    /// Reserve an open teamId in a match lobby using a display name and the private match password if
+    /// Reserve the first open external team in a match lobby using an optional display name and the private match password if
     /// required. Returns teamId, name, claimId, controllerWebsocketPath and credential.
     pub async fn join_match(
         &self,
         id: &str,
-        team_id: &str,
-        name: &str,
+        name: Option<&str>,
         password: Option<&str>,
     ) -> Result<Value> {
         self.request(
             Method::POST,
             format!("matches/{}/player-team", seg(id)?),
-            Some(json!({"teamId": team_id, "name": name, "password": password})),
+            Some(json!({"name": name, "password": password})),
             &[],
         )
         .await

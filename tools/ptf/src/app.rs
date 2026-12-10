@@ -162,7 +162,7 @@ pub enum Action {
     Restart,
     Leave,
     EndPractice(String),
-    Join(String, String),
+    Join(String),
     RecoverClaim(String, String),
     CreateMatch,
     QuickPlay,
@@ -526,7 +526,7 @@ impl App {
                 | Action::QuickPlay
                 | Action::Handover(_)
                 | Action::Follow(..)
-                | Action::Join(_, _)
+                | Action::Join(_)
                 | Action::RecoverClaim(_, _)
         ) && self.manifest().is_err()
         {
@@ -1113,14 +1113,14 @@ impl App {
                 }
                 self.watch_url = None;
             }
-            Action::Join(id, team) => {
+            Action::Join(id) => {
                 let (bot, manifest) = self.prepared(cancel).await?;
                 let team_name = get(0).trim();
                 let password = (!get(1).is_empty()).then(|| get(1));
-                let grant = self.api.join_match(&id, &team, team_name, password).await?;
+                let grant = self.api.join_match(&id, Some(team_name), password).await?;
                 let claim = string(&grant, "claimId")?.to_owned();
                 let result = self
-                    .connection(&grant, &grant, "controller", team_name.into())
+                    .connection(&grant, &grant, "controller", string(&grant, "name")?.into())
                     .and_then(|connection| {
                         self.launch(
                             bot,

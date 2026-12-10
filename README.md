@@ -39,7 +39,7 @@ cargo run --locked -p program-the-flag-sdk --example practice-match -- host
 cargo run --locked -p program-the-flag-sdk --example practice-match -- join LOBBY_ID
 ```
 
-Join accepts the full ID or the unique eight-character ID in Games and obtains a fresh team key. To play again, run the same controller with the new ID. For an existing reservation, Games provides a command with your private environment. Pass `--replace` only to revoke its current key and disconnect its bot. Private lobbies accept `PTF_MATCH_PASSWORD`. See [player workflows](PLAYER_GUIDE.md).
+Join accepts the full ID or the unique eight-character ID in Games and obtains a fresh team key. To play again, run the same controller with the new ID. For an existing reservation, Games provides a command with your private environment. Pass `--replace` only to revoke its current key and disconnect its bot. Set `PTF_TEAM_NAME` for a custom team name and `PTF_MATCH_PASSWORD` for a private lobby. See [player workflows](PLAYER_GUIDE.md).
 
 The website has walkthroughs for [Practice](https://programtheflag.dev/how-to-play.html#practice), [hosting](https://programtheflag.dev/how-to-play.html#host), and [joining](https://programtheflag.dev/how-to-play.html#connect). For a local game, open those paths on your local origin.
 
@@ -64,12 +64,12 @@ example with the controller URL, team ID, and credential for your team.
 
 ```sh
 PTF_URL=wss://programtheflag.dev/ws/v2/matches/MATCH_ID/controller \
-PTF_CREDENTIAL=TEAM_CREDENTIAL PTF_TEAM_ID=red \
+PTF_CREDENTIAL=TEAM_CREDENTIAL PTF_TEAM_ID=ASSIGNED_TEAM_ID \
 cargo run -p program-the-flag-sdk --example controller
 ```
 
 For practice, set `PTF_ROLE=practice` and use the practice endpoint and
-credential. The example picks the `player` team automatically. It signals
+credential. The example reads its assigned team ID from the welcome. It signals
 readiness in the lobby and moves one unit in a circle while running.
 The practice page provides the command with the arena's values filled in.
 

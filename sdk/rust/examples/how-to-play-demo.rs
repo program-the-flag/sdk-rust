@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 // Refresh the single runner's command up to ten times per second.
                 let now = Instant::now();
                 if now >= next_input
-                    && let Some(unit) = state.units.iter().find(|u| u.team_id == client.team_id())
+                    && let Some(unit) = state.units.iter().find(|u| u.team_id == session.team_id())
                 {
                     session.send_inputs(vec![controls(unit)]).await?;
                     next_input = now + Duration::from_millis(100);

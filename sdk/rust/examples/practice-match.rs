@@ -59,7 +59,7 @@ fn browser_reservation(origin: &reqwest::Url, id: &str) -> Option<Value> {
     }
     Some(
         json!({"controllerWebsocketPath":path, "teamId":env::var("PTF_TEAM_ID").ok()?, "credential":env::var("PTF_CREDENTIAL").ok()?,
-        "watchPath":watch.path(), "gameId":id, "name":env::var("PTF_TEAM_NAME").unwrap_or_else(|_|"SDK Runners".into())}),
+        "watchPath":watch.path(), "gameId":id, "name":env::var("PTF_TEAM_NAME").ok()}),
     )
 }
 
@@ -118,15 +118,14 @@ async fn reserve(
             return Err("You already reserved this team. Copy the launch command from Games, or pass --replace to revoke its key and disconnect its bot.".into());
         }
     } else {
-        let team = slots["openTeams"][0]["teamId"]
+        slots["openTeams"][0]["teamId"]
             .as_str()
             .filter(|_| slots["phase"] == "lobby")
             .ok_or("Lobby full or already started. Choose an open lobby in Games.")?;
         player
             .join_match(
                 id,
-                team,
-                "SDK Runners",
+                env::var("PTF_TEAM_NAME").ok().as_deref(),
                 env::var("PTF_MATCH_PASSWORD").ok().as_deref(),
             )
             .await?
@@ -187,12 +186,7 @@ async fn play(
     let mut started = false;
     let mut running = false;
     let mut setup = |state: &StateSnapshot| ConfigureTeamPayload {
-        name: Some(
-            grant
-                .and_then(|g| g["name"].as_str())
-                .unwrap_or("SDK Runners")
-                .into(),
-        ),
+        name: None,
         units: state
             .units
             .iter()
@@ -334,7 +328,7 @@ async fn main() -> Result<()> {
                 .create_match(&json!({
                     "config": cfg,
                     "access": { "visibility": "public" },
-                    "claimTeam": { "teamId": cfg.teams[0].id, "name": "SDK Runners" }
+                    "claimTeam": { "name": env::var("PTF_TEAM_NAME").ok() }
                 }))
                 .await?
         }

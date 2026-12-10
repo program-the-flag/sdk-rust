@@ -111,11 +111,10 @@ impl App {
         };
         player.controller_type = ControllerType::External;
         cpu.controller_type = ControllerType::Cpu;
-        let claim = json!({"teamId": player.id, "name": self.settings.current().team});
         let arena = self
             .api
             .create_match(
-                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":claim}),
+                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":{}}),
             )
             .await?;
         let id = string(&arena, "matchId")?.to_owned();

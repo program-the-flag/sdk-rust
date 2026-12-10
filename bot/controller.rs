@@ -9,6 +9,7 @@ use program_the_flag_sdk::{
 pub struct Bot;
 
 impl Strategy for Bot {
+    // Use the assigned team ID to find our runners. The setup may also supply a custom team name.
     // The SDK sends this formation in the lobby and signals ready after acknowledgement.
     fn setup(&mut self, state: &StateSnapshot, context: &Context) -> ConfigureTeamPayload {
         let mut setup = ConfigureTeamPayload {

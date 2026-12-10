@@ -30,7 +30,7 @@ Keys are case-sensitive. Keep identifiers and credentials as strings. The follow
 | Match configuration | Includes `field: {width, height}`, simulation and broadcast rates (`tickRateHz`, `updateRateHz`), `maxInputRateHz`, `teams`, `roster`, `terrain`, `flagsPerTeam`, `jailLockSeconds` and `seed`. Each team has an `id`, `territory`, `jail` and flag bases. Read the current defaults before changing any values. |
 | Field and terrain | Authored maps allow up to 9,000 units on each axis. The server generates terrain effects from the map's surface kinds. A manually configured field allows up to 10,000 units on each axis. Supply an `effect` for every non-wall terrain patch in a full configuration and omit it for walls. |
 | Match listing | Select `gameId` from the listing and `teamId` from `playerJoining.openTeams[]`. Your reservation, when present, is `playerJoining.ownTeam` with a `claimId`. |
-| Reservation | `{teamId, name, claimId, controllerWebsocketPath, credential}`. Give the whole object to the controller factory. Keep the replacement identifiers returned when resuming. |
+| Reservation | `{teamId, name, color, claimId, controllerWebsocketPath, credential}`. Give the whole object to the controller factory. Keep the replacement identifiers returned when resuming. |
 | Owned arena | `arenaId`, `kind`, `hostWebsocketPath`, `controllerWebsocketPath` and `teams[]`. Team entries expose `teamId`, `hasCredential` and, when applicable, `credentialVersion`. |
 | Practice | Create a lobby with `{}` for the scripted course, `{"mapId":"grass_field"}` for a built-in field, or `{"preset":{"tournamentId":"…","stage":0,"side":0}}` for a released stage. The response includes `arenaId`, both socket paths and `controllerCredential`. An ordinary reset takes `radius`, `topSpeed`, `forwardAcceleration`, `rearwardAcceleration`, `lateralAcceleration`, `angularAcceleration` and `flagSpeedMultiplier`. |
 | Tournament setup | `event` has a `title`, four `stages` and optional `manualAdvancement`. Each stage includes a `name`. Its `settings` accepts only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`, `jailLockSeconds` and `roster`. Use the stage's `map` to change the field or terrain. The top-level `access` controls visibility. |
@@ -58,11 +58,11 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 
 | Method | When to use it |
 | --- | --- |
-| `join_match` | Reserve an open teamId in a match lobby using a display name and the private match password if required. Returns teamId, name, claimId, controllerWebsocketPath and credential. |
+| `join_match` | Reserve the first open external team in a match lobby using an optional display name and the private match password if required. Returns teamId, name, claimId, controllerWebsocketPath and credential. |
 | `resume_team` | Recover your reservation using the match ID and current claimId. Save the returned replacement claimId and credential for subsequent calls. |
 | `leave_team` | Release your lobby reservation using the match ID and current claimId. Success has an empty response body. |
 | `match_defaults` | Fetch the complete default match configuration, including field, teams, roster and rates. Use it as the starting configuration for a new match. |
-| `create_match` | Host a match. Supply access, optional config from match defaults, and optional `claimTeam: { teamId, name }` to reserve an external team for this account before listing. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath, and the playerTeam grant when requested. |
+| `create_match` | Host a match. Supply access, optional config from match defaults, and optional `claimTeam: { name? }` to reserve an external team for this account before listing. Returns matchId, watchPath, hostWebsocketPath, controllerWebsocketPath, and the playerTeam grant when requested. |
 | `end_match` | Close the match identified by matchId and release the owner's hosting slot. Success has an empty response body. |
 | `reopen_team` | As owner of a lobby, reopen a team slot using its current `credentialVersion`. A stale version fails the precondition. Success has an empty response body. |
 
