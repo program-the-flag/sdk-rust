@@ -33,15 +33,23 @@ The bot receives the following environment values:
 | `PTF_ROLE` | `controller`, `practice`, or `tournament` |
 | `PTF_TEAM_NAME` | Team display name selected by the player |
 
-These are supplied only when starting the bot. The account session belongs
-to the CLI. Avoid printing connection credentials or committing them in
-your project.
+The CLI supplies the five connection settings only when starting the bot.
+It removes `PTF_EMAIL`, `PTF_PASSWORD`, `PTF_EVENT_PASSWORD` and
+`PTF_MATCH_PASSWORD` from both the build and launch environments.
+The account session stays in the CLI. Avoid printing connection credentials
+or committing them in your project.
 
 The SDK runners handle the WebSocket, lobby setup, readiness acknowledgement,
 input pacing, and reconnecting across tournament fixtures. Supply an
 `inputs` callback and optionally a `setup` callback that returns the team
 configuration. In Node use `runBot`, in Java use `BotRunner.run`, and in
 Rust implement `runner::Strategy` and call `runner::run`.
+
+Return a command with all three axes zero to release a unit's controls.
+Each accepted batch clears prior controls for all omitted units. In hosted
+matches and tournaments the SDK automatically removes verified neutral rows.
+An all-neutral decision still sends one batch. Returning an empty list from
+the strategy skips that decision entirely. Practice keeps explicit rows.
 
 With `runner_status = true` in the manifest, a runner reports status by
 writing one line at a time to stdout. For example:
@@ -58,6 +66,8 @@ omit `runner_status` and rely on process and log status.
 ## Read the fixture map
 
 The runner supplies the current resolved configuration to setup and input callbacks. Read it again on a new fixture. Terrain contains both sides of the actual field, and roster entries give unit radii. Use the bounds to decide how much clearance your own route needs.
+
+On hosted connections the SDKs request authored maps with `asymmetricMaps=1` and `diagonalJails=1`. Treat `config.map` as optional. Local Practice can omit the authored map on asymmetric fields. The resolved `terrain` and `teams` give the actual patches, flag positions and jails in either case.
 
 Node:
 

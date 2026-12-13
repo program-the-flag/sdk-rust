@@ -2,7 +2,16 @@
 
 ## Demo
 
-Start in the [Demo chapter](https://programtheflag.dev/how-to-play.html#demo). Paste the Browser tab’s JavaScript into the console, or select your SDK and run its `how-to-play-demo` command. Paste the pairing code to connect. One runner collects the flag, brakes, turns, and scores in the browser arena.
+Start in the [Demo chapter](https://programtheflag.dev/how-to-play.html#demo). Paste the Browser tab’s JavaScript into the console, or select your SDK and run its `how-to-play-demo` command. The command opens the demo in your default browser and pairs automatically. Allow local network access if prompted. If needed, choose **Connect manually** in the SDK tab and paste the pairing code from your terminal. One runner collects the flag, brakes, turns, and scores in the browser arena.
+
+## Practice exercises
+
+In the **Practice** tab, below **Local Practice** and **Set up Online Practice**, choose a preset and select **Start locally** or **Start online**. You can also choose an exercise on the [Practice page](https://programtheflag.dev/practice/).
+
+- **Obstacle Course** gives your bot one runner on the left and no opponent. Steer through the maze and over both ice crossings, collect the right flag and bring it back across midfield. The starting position and heading are fixed. The starter needs your steering logic to navigate the obstacles.
+- **1v1** gives you one runner against a CPU runner on Grass Field. A new session draws your side at random. Use your team ID to find your home territory and the opposing flag. Resets and reconnects keep the same side. To practice against another bot, choose **Second SDK bot** in the local browser lobby and apply settings before connecting.
+
+Keep the Local Practice browser tab open while playing. Online Practice runs on the server and provides a watch link. To discover exercises from code, call `practicePresets()` in Node or Java, or `practice_presets().await` in Rust. Pass the selected exercise ID as `presetId`. For example, `{"presetId":"obstacle-course"}` starts the solo exercise. Its `start` field gives the fixed position, and the exercise ignores custom starting positions and headings.
 
 ## Your first match
 
@@ -12,11 +21,30 @@ On platforms with a bundled launcher, open the terminal with `npm run play` (Nod
 
 Watch North and South run toward the flag. The carrier stops and turns before heading home. Follow [Build your bot with the SDK](https://programtheflag.dev/how-to-play.html#bot) to edit the same controller and turn while running.
 
-### Test your controller
+To leave the starter unchanged, start a new Local Practice match. Choose **Assign bot to …**, clear the suggested path with Ctrl+U and enter the included copy for your SDK. It already has the carrier edit from step 1.
 
-Watch the starter pick up the flag in Local Practice. It brakes before turning home. Save your edit, reset the match on the same field, restart your controller, and play again. Watch whether the carrier keeps moving as it turns.
+- Node.js — `bot/controller-build-your-bot.mjs`
+- Java — `bot/controller-build-your-bot.java`
+- Rust — `bot/controller-build-your-bot.rs`
 
-If you used the team’s **Connect bot** command directly, choose **Reset match**, then **Disconnect bot**. Stop the old process. Copy the current command under **Connect bot**, run it in your edited checkout, click **Connect** in the browser, and wait for **Ready** before starting. In a terminal-managed match, use **Restart …** in the terminal.
+Use an absolute path if you launched the terminal from another checkout.
+
+### Quickly test subsequent changes
+
+To try another edit on the same field, save the file your bot is using and click **Reset match** in the browser. Choose the instructions for how you connected your bot.
+
+#### SDK terminal menu — Assign bot to …
+
+1. In the SDK’s interactive terminal menu, select **Restart …** for your team. The SDK rebuilds and reloads the assigned controller.
+2. In the browser, wait for **Ready**, then click **Start match**.
+
+#### Browser — Connect bot
+
+1. Click **Disconnect bot** for your team. If the old bot is still running, stop it in its terminal.
+2. Expand **Connect bot**, select your SDK and shell, then click **Copy command**. Run the new command from the SDK checkout containing your edits.
+3. If you copied the command manually, click **Connect**. Once your team shows **Ready**, click **Start match**.
+
+### Practice with your own controller
 
 On **Obstacle Course**, steer a free runner around a wall and across midfield. On **Grass Field**, bring an opposing flag into your territory. Watch the midfield crossing on the field. For a capture, look in the practice feed for the scoring team and flag, then check the scoreboard. For hints, see **Build your bot with the SDK**. Jailing the opposing roster earns a different point.
 
@@ -78,7 +106,11 @@ bot.onSnapshot = state => {
 await bot.connect();
 ```
 
-Pass the private match password when required. Refresh the game list if the lobby fills up. To recover a reservation, read `playerJoining.ownTeam.claimId` from `listGames()` and call `resumeTeam`. This returns a new claim ID and controller credential. Use the new claim ID for subsequent operations. Use the original credential to reconnect a disconnected bot when you still have it. Use `leaveTeam` to release a lobby reservation.
+Every accepted input batch replaces your team's previous controls. In matches and tournaments, `sendInputs` (`send_inputs` in Rust) automatically omits commands with three zero axes when the SDK can verify every unit belongs to your team. A direct call with an empty list releases all controls. If you use the strategy runner, return explicit zero commands to release controls because an empty strategy result skips sending. Practice keeps every command for progress tracking.
+
+`joinableMatches()` excludes games where your account already has a reservation. Choose a game by `gameId` and supply the private match password when required. The server assigns an open team and returns its `teamId`. Refresh the game list if the lobby fills up.
+
+To reconnect, reuse your saved credential. If you lost it, read `playerJoining.ownTeam.claimId` from `listGames()` and call `resumeTeam`. This replaces the claim ID and controller credential. Save both new values. Use `leaveTeam` to release a lobby reservation.
 
 Java exposes the same operations with Jackson `JsonNode` results. Rust uses snake_case methods, async network operations, and `serde_json::Value` for HTTP payloads. Both have typed controller snapshots, inputs, and team setup. The Practice Match example in each SDK shows account sign-in, team setup, movement, and arena cleanup. Its host mode adds a CPU opponent and a live score.
 
@@ -87,8 +119,8 @@ Java exposes the same operations with Jackson `JsonNode` results. Rust uses snak
 - **Match.** Fetch `matchDefaults`, edit the map, teams, roster, or game settings, and call `createMatch` with the configuration and access settings. A player joins an external slot with `joinMatch` and passes the grant to `controller`.
 - **Host controls.** Call `host(arena)` and connect. Use `configureMatch` in the lobby, then `startMatch`, `pauseMatch`, `resumeMatch`, or `resetMatch`. An external team's ready signal is visible in `teamSetup`. Only the host starts an ordinary match. Use `ownedArenas` to recover the host connection and `endMatch` to release the match slot.
 - **Reopen a slot.** From the lobby, the owner can call `reopenTeam` with the current `credentialVersion` from `ownedArenas`. This revokes the reservation and disconnects its controller.
-- **Practice.** Call `createPractice` with `{}` for the scripted course, `{mapId}` for a built-in field, or `{preset: {tournamentId, stage, side}}` for a released event stage with fixed stats. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. In the lobby, optionally configure the team and then call `setTeamReady(true)` (`set_team_ready(true)` in Rust). Send movement once the phase is `running`.
-- **Practice resets and recovery.** The host can apply new unit stats with `resetPractice` on a scripted course or built-in field. The controller stays connected and keeps its team setup. Signal readiness again when the arena returns to the lobby. Use `ownedArenas`, `rotatePracticeCredential`, and `endPractice` to resume or clean up.
+- **Practice.** Choose one setup for `createPractice`. Use `{}` for the scripted course, `{presetId}` for a curated exercise, `{mapId}` for a built-in field, or `{preset: {tournamentId, stage, side}}` for a released event stage with fixed stats. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. In the lobby, optionally configure the team and then call `setTeamReady(true)` (`set_team_ready(true)` in Rust). Send movement once the phase is `running`.
+- **Practice resets and recovery.** The host can apply new unit stats with `resetPractice` on a scripted course, built-in field or curated exercise. The controller stays connected and keeps its team setup. Signal readiness again when the arena returns to the lobby. Use `ownedArenas`, `rotatePracticeCredential`, and `endPractice` to resume or clean up.
 - **Viewing.** Open the created match or public listing’s `watchPath` on your server origin for a reusable account view. Created and resumed Practice arenas also expose an owner-only `watchPath`. A match owner, reserved player, or entrant in the live fixture can call `watchLink(matchId)`. Open the full URL, including the part after `#`, to admit one guest spectator. It expires after five minutes if unused. An admitted spectator can continue watching the live match. Mint a fresh link for another viewer or reconnection.
 
 A Practice arena created through the SDK can run headlessly, even if you later open it in the browser. For an arena created on the Practice page, keep that tab visible while you run your bot. Five continuous minutes in the background ends the arena. Closing or leaving the page gives you 15 seconds from the detected disconnect to return. After expiry, connect your bot using the new arena’s URL and credential.
@@ -106,6 +138,8 @@ Open Tournaments, select your event, register a team, then follow it with your s
 ## Host and enter tournaments
 
 Tournaments use self-registration. The browser’s **Create team** button and `enterEvent` register a team in the same tournament. The browser’s **Get controller credential** button and `tournamentCredential` issue the same type of reusable key.
+
+Group standings award 3 `points` for a win, 1 for a draw and 0 for a loss. The `captures` field sums the team's match points from flag captures and jailing the entire opposing roster. The `differential` field subtracts match points conceded from match points scored.
 
 | Action | SDK calls |
 | --- | --- |

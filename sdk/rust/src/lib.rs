@@ -198,7 +198,7 @@ impl Client {
             ""
         };
         uri.path_and_query = Some(
-            format!("{path}{separator}diagonalJails=1{metrics_query}")
+            format!("{path}{separator}asymmetricMaps=1&diagonalJails=1{metrics_query}")
                 .parse()
                 .map_err(Error::transport)?,
         );
@@ -253,6 +253,9 @@ impl Client {
         let mut session = Session {
             socket: Some(socket),
             team_id: self.team_id().to_owned(),
+            // Local Practice invitations also join as controllers, without a credential.
+            owned_units: (join.role == SessionRole::Controller && join.credential.is_some())
+                .then(HashSet::new),
             sequence: 0,
             tick: 0,
             decoder: Decoder::default(),
@@ -312,6 +315,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// receive acknowledgments, pong replies or server rejections.
 pub struct Session {
     team_id: String,
+    owned_units: Option<HashSet<UnitId>>,
     socket: Option<Socket>,
     sequence: u64,
     tick: u64,
@@ -373,6 +377,22 @@ impl Session {
         result
     }
 
+    fn update_roster(&mut self, snapshot: Option<&StateSnapshot>) {
+        let Some(owned) = &mut self.owned_units else {
+            return;
+        };
+        owned.clear();
+        if let Some(state) = snapshot {
+            owned.extend(
+                state
+                    .units
+                    .iter()
+                    .filter(|unit| unit.team_id == self.team_id)
+                    .map(|unit| unit.id.clone()),
+            );
+        }
+    }
+
     async fn receive(&mut self) -> Result<Option<Event>, Error> {
         while let Some(message) = self.read().await? {
             let received_at = self.metrics.as_ref().map(|_| Instant::now());
@@ -386,7 +406,11 @@ impl Session {
                         ServerMessage::Error(error) if !error.recoverable => {
                             return Err(Error::Rejected(error.clone()));
                         }
-                        ServerMessage::StateSnapshot(_) => self.tick = envelope.tick,
+                        ServerMessage::MatchConfig(_) => self.update_roster(None),
+                        ServerMessage::StateSnapshot(snapshot) => {
+                            self.tick = envelope.tick;
+                            self.update_roster(Some(snapshot));
+                        }
                         _ => {}
                     }
                     if let Some((metrics, now)) = self.metrics.as_mut().zip(received_at) {
@@ -422,6 +446,7 @@ impl Session {
                 }
                 Message::Binary(bytes) => match self.decoder.decode(&bytes)? {
                     Decoded::MissingBaseline => {
+                        self.update_roster(None);
                         if self
                             .last_request
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -432,8 +457,11 @@ impl Session {
                         }
                     }
                     Decoded::Stale => {}
-                    Decoded::Snapshot(tick, snapshot) => {
+                    Decoded::Snapshot(tick, snapshot, keyframe) => {
                         self.tick = tick;
+                        if keyframe {
+                            self.update_roster(Some(&snapshot));
+                        }
                         if let Some((metrics, now)) = self.metrics.as_mut().zip(received_at) {
                             metrics.snapshot(snapshot.phase == MatchPhase::Running, now);
                             self.report_metrics(now).await?;
@@ -518,7 +546,11 @@ impl Session {
     /// Returns the sequence used by the input acknowledgment. Its `applied_tick` is the earliest
     /// eligible tick. A newer batch from the same team can supersede these inputs before then.
     /// Invalid axes and blank or duplicate IDs return [`Error::InvalidCommand`] before transmission.
-    pub async fn send_inputs(&mut self, inputs: Vec<UnitInput>) -> Result<u64, Error> {
+    ///
+    /// Hosted controllers automatically omit all-zero rows when every ID belongs to the current
+    /// roster. An all-neutral batch still sends an empty list to release previous controls.
+    /// Practice and unverified batches retain every row.
+    pub async fn send_inputs(&mut self, mut inputs: Vec<UnitInput>) -> Result<u64, Error> {
         let mut ids = HashSet::new();
         for input in &inputs {
             if input.unit_id.trim().is_empty() || !input.is_valid() || !ids.insert(&input.unit_id) {
@@ -527,6 +559,12 @@ impl Session {
                     input.unit_id
                 )));
             }
+        }
+        if let Some(owned) = &self.owned_units
+            && ids.len() <= owned.len()
+            && ids.iter().all(|id| owned.contains(*id))
+        {
+            inputs.retain(|i| i.forward != 0.0 || i.lateral != 0.0 || i.turn != 0.0);
         }
         self.send(ClientMessage::UnitInputs(UnitInputsPayload { inputs }))
             .await

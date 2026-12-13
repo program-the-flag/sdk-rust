@@ -36,6 +36,9 @@ pub struct Options {
     /// Browser lobby invitation supplied by the Local Practice page.
     #[arg(long)]
     pub attach: Option<String>,
+    /// Open a curated exercise with your selected controller.
+    #[arg(long, conflicts_with_all = ["attach","config","bot"])]
+    pub preset: Option<String>,
     /// Preload a hosted match configuration JSON file in the browser.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -62,11 +65,12 @@ pub struct Lobby {
     pub teams: Vec<Team>,
     pub phase: String,
     pub watch: String,
+    #[serde(rename = "playerTeam")]
+    pub player_team: Option<String>,
     pub error: Option<String>,
 }
 
 struct ManagedBot {
-    path: PathBuf,
     process: Process,
     relay: JoinHandle<()>,
     journal: Journal,
@@ -114,7 +118,15 @@ impl LocalMatch {
         } else {
             Listener::for_origin(&origin).await?
         };
-        let lobby_url = format!("{origin}/practice/local/#manager={}", listener.code());
+        let query = if let Some(id) = &options.preset {
+            format!("?preset={}", crate::exercise(id)?.id)
+        } else {
+            String::new()
+        };
+        let lobby_url = format!(
+            "{origin}/practice/local/{query}#manager={}",
+            listener.code()
+        );
         let config: Option<Value> = options
             .config
             .as_ref()
@@ -178,6 +190,25 @@ impl LocalMatch {
         Ok(())
     }
 
+    pub async fn launch_player(
+        &mut self,
+        path: &Path,
+        cancel: &mut watch::Receiver<bool>,
+        journal: &Journal,
+    ) -> Result<()> {
+        tokio::select! {
+            result = timeout(Duration::from_secs(120),self.wait_lobby()) => result??,
+            _ = cancel.changed() => return Err(err("Cancelled")),
+        }
+        let team = self
+            .lobby
+            .borrow()
+            .player_team
+            .clone()
+            .ok_or_else(|| err("Browser did not load the preset"))?;
+        self.launch(&team, path, cancel, journal).await
+    }
+
     pub fn running(&self, team: &str) -> bool {
         self.bots.contains_key(team)
     }
@@ -189,7 +220,10 @@ impl LocalMatch {
                 journal.log(format!("[{id}] {line}"));
             }
             if let Some(status) = bot.process.exited()? {
-                journal.log(format!("[{id}] {} exited ({status})", bot.path.display()));
+                journal.log(format!(
+                    "[{id}] {} exited ({status})",
+                    self.projects[id].display()
+                ));
                 exited.push(id.clone());
             }
         }
@@ -281,7 +315,6 @@ impl LocalMatch {
         self.bots.insert(
             team.into(),
             ManagedBot {
-                path: path.into(),
                 journal,
                 process,
                 relay,

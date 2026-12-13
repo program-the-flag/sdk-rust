@@ -36,6 +36,31 @@ fn status(event: &str) {
     println!("PTF_STATUS {{\"version\":1,\"event\":\"{event}\"}}");
 }
 
+struct Reconnects {
+    tournament: bool,
+    attempts: u8,
+}
+
+impl Reconnects {
+    fn retry_transport(&mut self) -> bool {
+        if self.attempts >= 5 || (!self.tournament && self.attempts == 0) {
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
+
+    fn disconnected(&mut self) -> bool {
+        // A tournament normally closes the socket between successful fixtures.
+        if self.tournament {
+            self.attempts = 0;
+        } else {
+            self.attempts += 1;
+        }
+        self.attempts < 5
+    }
+}
+
 /// Connect and run the strategy with the launcher environment.
 pub async fn run(mut strategy: impl Strategy) -> Result<(), Box<dyn StdError>> {
     let result = play(&mut strategy).await;
@@ -68,7 +93,10 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
         team_id: client.team_id().into(),
         team_name: requested_name.clone().unwrap_or_default(),
     };
-    let mut retry = 0;
+    let mut reconnects = Reconnects {
+        tournament,
+        attempts: 0,
+    };
     loop {
         let connection = if let Some(code) = &invite {
             let origin = env::var("PTF_LOCAL_ORIGIN")
@@ -91,8 +119,7 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
-            Err(Error::Transport(_)) if retry > 0 && retry < 5 => {
-                retry += 1;
+            Err(Error::Transport(_)) if reconnects.retry_transport() => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -165,10 +192,43 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
         if invite.is_some() {
             return Ok(());
         }
-        retry += 1;
-        if !tournament && retry >= 5 {
+        if !reconnects.disconnected() {
             return Err("Controller disconnected repeatedly".into());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tournament_retries_are_bounded_per_fixture() {
+        let mut retries = Reconnects {
+            tournament: true,
+            attempts: 0,
+        };
+        for _ in 0..8 {
+            assert!(retries.retry_transport());
+            assert!(retries.disconnected());
+        }
+        for _ in 0..5 {
+            assert!(retries.retry_transport());
+        }
+        assert!(!retries.retry_transport());
+    }
+
+    #[test]
+    fn ordinary_matches_fail_fast_and_limit_reconnects() {
+        let mut retries = Reconnects {
+            tournament: false,
+            attempts: 0,
+        };
+        assert!(!retries.retry_transport());
+        for _ in 0..4 {
+            assert!(retries.disconnected());
+        }
+        assert!(!retries.disconnected());
     }
 }

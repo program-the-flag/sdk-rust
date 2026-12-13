@@ -8,7 +8,7 @@ Open the [capture demo](https://programtheflag.dev/how-to-play.html#demo), try t
 cargo run --locked -p program-the-flag-sdk --example how-to-play-demo
 ```
 
-Paste the pairing code into the page. The bot joins, signals ready, picks up the flag, brakes, turns, and accelerates home. Edit the strategy in `sdk/rust/examples/how-to-play-demo.rs`. When testing on another origin, use the command shown on that page.
+The command opens the demo in your default browser and pairs automatically. Allow local network access if prompted. If needed, choose **Connect manually** in the SDK tab and paste the pairing code from your terminal. The bot joins, signals ready, picks up the flag, brakes, turns, and accelerates home. Edit the strategy in `sdk/rust/examples/how-to-play-demo.rs`. When testing on another origin, use the command shown on that page.
 
 ## 2. Run a practice match
 
@@ -23,6 +23,8 @@ Sign in when prompted and open **Watch practice** in a browser signed into the s
 ## Play with your own controller
 
 Edit `bot/controller.rs` in the standalone checkout and run `cargo run --bin ptf` to open the player TUI with your bot selected. Choose **Play against CPU** for a default match with a live score and clock, or **Practice with this bot** to choose a scripted course, built-in map, or released tournament preset. Sign in, review your controller and roster, then start Practice. Choose **Watch in browser** to see it run.
+
+In **Practice**, choose **Obstacle Course** or **1v1**, then **Start locally** or **Start online**. See [Practice exercises](PLAYER_GUIDE.md#practice-exercises). Run `cargo run --locked --bin ptf -- practice list` for IDs, `cargo run --locked --bin ptf -- practice --preset 1v1` for hosted play or `cargo run --locked --bin ptf -- local --preset obstacle-course` for browser-hosted play. The player API exposes `practice_presets()`. Supply the chosen ID as `presetId` when creating Practice.
 
 For an official tournament, run `cargo run --locked --bin ptf -- enter TOURNAMENT_ID` from this checkout. The command builds your edited starter, registers or resumes your team, and waits for fixtures. For headless sign-in or a team key already issued by the website, see the [tournament launch instructions](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal).
 
@@ -148,8 +150,38 @@ payload. Transport and protocol failures have separate error variants. Call
 `session.close().await?` to leave, or call `connect` again on the client to
 start a fresh session.
 
-Run `cargo test --locked -p program-the-flag-sdk` from the repository root.
+### Automatic omission of neutral controls
+
+In hosted matches and tournaments, `send_inputs` automatically omits rows
+with three zero axes when every ID belongs to your current roster. Keep
+your usual input cadence. Each accepted batch clears previous commands for
+omitted units. If all commands are neutral, the SDK still sends an empty batch.
+When using the strategy runner, return explicit neutral commands to release
+controls. Returning an empty vector from the strategy skips sending.
+
+```rust
+// Build one command per unit from the current snapshot.
+use program_the_flag_sdk::protocol::UnitInput;
+let commands = state.units.iter()
+    .filter(|unit| unit.team_id == session.team_id())
+    .map(|unit| UnitInput {
+        unit_id: unit.id.clone(),
+        forward: if unit.jailed { 0.0 } else { 0.5 },
+        lateral: 0.0,
+        turn: 0.0,
+    })
+    .collect();
+// Send even when everyone is idle so old controls are released.
+let sequence = session.send_inputs(commands).await?;
+```
+
+Nonzero commands for jailed units stay in the batch. The SDK keeps every
+row in Practice, while awaiting a roster snapshot after connecting or
+reconfiguration, and for oversized batches or unknown and opposing IDs.
+Duplicate IDs and invalid axes still fail locally before filtering.
 
 ## Build and test
+
+Run `cargo test --locked -p program-the-flag-sdk` from the repository root.
 
 Use Rust 1.99.1 or newer. From the standalone repository root, run `cargo test --workspace --locked` and `cargo build --locked -p program-the-flag-sdk --examples`. The `protocol` module provides wire types and client helpers. Server-side config validation, match normalization and defaults, terrain effects, and spawn formation are implemented by the game server. Fetch authoritative defaults via `PlayerClient::match_defaults`.

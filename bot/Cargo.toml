@@ -3,10 +3,15 @@ name = "ptf-bot"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "ptf-bot"
 
 [[bin]]
 name = "ptf-bot"
 path = "main.rs"
+
+[[bin]]
+name = "ptf-build-your-bot"
+path = "build-your-bot.rs"
 
 [dependencies]
 program-the-flag-sdk = { path = "../sdk/rust" }

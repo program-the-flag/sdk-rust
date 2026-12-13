@@ -59,7 +59,7 @@ pub(crate) struct Decoder {
 }
 
 pub(crate) enum Decoded {
-    Snapshot(u64, StateSnapshot),
+    Snapshot(u64, StateSnapshot, bool),
     MissingBaseline,
     Stale,
 }
@@ -211,7 +211,7 @@ impl Decoder {
             self.baseline = Some((version, index));
         }
         self.latest_version = version;
-        Ok(Decoded::Snapshot(tick, snapshot))
+        Ok(Decoded::Snapshot(tick, snapshot, kind == 1))
     }
 }
 
@@ -232,11 +232,11 @@ mod tests {
     #[test]
     fn decodes_jail_lock_and_recovers_its_own_baseline() {
         let mut decoder = Decoder::default();
-        let Ok(Decoded::Snapshot(_, locked)) = decoder.decode(&fixture("keyframe")) else {
+        let Ok(Decoded::Snapshot(_, locked, true)) = decoder.decode(&fixture("keyframe")) else {
             panic!("expected a jail snapshot");
         };
         assert!(locked.units[1].jail_locked);
-        let Ok(Decoded::Snapshot(_, unlocked)) = decoder.decode(&fixture("dynamic")) else {
+        let Ok(Decoded::Snapshot(_, unlocked, false)) = decoder.decode(&fixture("dynamic")) else {
             panic!("expected an unlocked snapshot");
         };
         assert!(unlocked.units[1].jailed);
@@ -273,7 +273,7 @@ mod tests {
         let keyframe = fixture("keyframe");
         assert!(matches!(
             decoder.decode(&keyframe),
-            Ok(Decoded::Snapshot(20, _))
+            Ok(Decoded::Snapshot(20, _, true))
         ));
         let original: serde_json::Value = rmp_serde::from_slice(&keyframe).unwrap();
         for (row, replacement) in [
@@ -296,7 +296,7 @@ mod tests {
         assert!(decoder.decode(&trailing).is_err());
         assert!(matches!(
             decoder.decode(&fixture("dynamic")),
-            Ok(Decoded::Snapshot(23, _))
+            Ok(Decoded::Snapshot(23, _, false))
         ));
     }
 }

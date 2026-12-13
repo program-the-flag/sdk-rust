@@ -27,6 +27,12 @@ async fn private_match(api: &PlayerClient) -> Result<(), Box<dyn Error>> {
         .await?;
     let id = arena["matchId"].as_str().unwrap();
     let host_grant = &arena["playerTeam"];
+    assert!(
+        !api.joinable_matches()
+            .await?
+            .iter()
+            .any(|game| game["gameId"] == id)
+    );
     assert_eq!(
         host_grant["name"],
         format!("Name {}", host_grant["teamId"].as_str().unwrap())

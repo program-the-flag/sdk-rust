@@ -1,0 +1,21 @@
+[
+  {
+    "id": "obstacle-course",
+    "name": "Obstacle Course",
+    "mapId": "obstacle_course",
+    "description": "Navigate the maze, cross the ice and bring the right flag home.",
+    "runners": 1,
+    "opponent": "none",
+    "side": "left",
+    "start": { "x": 55, "y": 30 }
+  },
+  {
+    "id": "1v1",
+    "name": "1v1",
+    "mapId": "grass_field",
+    "description": "Capture the opposing flag or tag the other runner on your side.",
+    "runners": 1,
+    "opponent": "cpu",
+    "side": "random"
+  }
+]

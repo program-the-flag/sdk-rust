@@ -24,6 +24,16 @@ impl Strategy for Bot {
         let Some(flag) = state.flags.iter().find(|f| f.team_id != context.team_id) else {
             return setup;
         };
+        // Face the opposing flag from the assigned spawn on either side.
+        if let [runner] = runners.as_slice() {
+            setup.units.push(UnitSetup {
+                unit_id: runner.id.clone(),
+                name: None,
+                starting_position: None,
+                starting_rotation: Some((flag.position.y - runner.position.y).atan2(flag.position.x - runner.position.x)),
+            });
+            return setup;
+        }
         if runners.len() != 2 || !context.config.as_ref().is_some_and(fits_opening) {
             return setup;
         }

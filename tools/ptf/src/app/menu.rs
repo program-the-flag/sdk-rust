@@ -177,7 +177,7 @@ impl App {
                         if local.running(&team.id) {
                             items.push(Item::new(
                                 format!("Restart {}", team.name),
-                                Action::LocalRestart(team.id.clone()),
+                                Action::LocalLaunch(team.id.clone()),
                             ));
                             items.push(Item::new(
                                 format!("Stop {}", team.name),
@@ -229,6 +229,33 @@ impl App {
                     ));
                 }
             }
+            Page::PracticeSetup(PracticeField::Exercise(item)) => {
+                details.push(item.name.clone());
+                details.push(item.description.clone());
+                details.push(format!(
+                    "{} runner · {} · {} side",
+                    item.runners,
+                    if item.opponent == "none" {
+                        "Solo"
+                    } else {
+                        "vs CPU"
+                    },
+                    item.side
+                ));
+                if let Some(label) = self.selected_bot_label() {
+                    details.push(label);
+                }
+                items.push(Item::new("Start locally", Action::LocalExercise(item)));
+                items.push(Item::new(
+                    "Start online",
+                    Action::LaunchPractice(PracticeField::Exercise(item), false),
+                ));
+                items.push(
+                    Item::new("Change bot", Action::SelectBot)
+                        .fields([field("Starter controller or bot.toml", "")]),
+                );
+                items.push(Item::new("Back", Action::Open(Page::Practice)));
+            }
             Page::PracticeSetup(field) => {
                 details.push(format!("Online Practice · {}", field.label()));
                 items.push(Item::new(
@@ -265,6 +292,12 @@ impl App {
                 items.push(Item::new("Local Practice", Action::Local));
                 if self.active.as_ref().is_none_or(|bot| bot.process.is_none()) {
                     items.push(Item::new("Set up Online Practice", Action::Practice));
+                }
+                for exercise in crate::EXERCISES.iter() {
+                    items.push(Item::new(
+                        exercise.name.clone(),
+                        Action::Open(Page::PracticeSetup(PracticeField::Exercise(exercise))),
+                    ));
                 }
                 for arena in entries(&self.api.owned_arenas().await?)
                     .filter(|arena| arena["kind"] == "practice")

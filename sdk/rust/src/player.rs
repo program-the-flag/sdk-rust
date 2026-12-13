@@ -243,7 +243,8 @@ impl PlayerClient {
             credential,
         ))
     }
-    /// List match lobbies with available reservations. Pass the selected gameId to `join_match`.
+    /// List lobbies where this account can reserve a team. Pass the gameId to `join_match`.
+    /// The server assigns an open team. Use `list_games` to find existing reservations.
     pub async fn joinable_matches(&self) -> Result<Vec<Value>> {
         let games = self.list_games().await?;
         Ok(games
@@ -253,6 +254,7 @@ impl PlayerClient {
             .filter(|g| {
                 g["gameType"] == "match"
                     && g["playerJoining"]["phase"] == "lobby"
+                    && g["playerJoining"]["ownTeam"].is_null()
                     && g["playerJoining"]["openTeams"]
                         .as_array()
                         .is_some_and(|slots| !slots.is_empty())
@@ -384,6 +386,12 @@ impl PlayerClient {
         )
         .await
     }
+    /// Discover curated exercises. Pass the selected id as presetId to create_practice.
+    pub async fn practice_presets(&self) -> Result<Value> {
+        self.request(Method::GET, "practice-arenas/presets".into(), None, &[])
+            .await
+    }
+
     /// List built-in Online Practice fields by id and display name.
     pub async fn practice_maps(&self) -> Result<Value> {
         self.request(Method::GET, "practice-arenas/maps".into(), None, &[])
@@ -413,9 +421,10 @@ impl PlayerClient {
             .ok_or_else(|| PlayerError::Invalid("Invalid Practice roster size".into()))
     }
 
-    /// Create a practice lobby. Supply an empty object for the scripted course, mapId for a
-    /// built-in field, or a released stage preset. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and
-    /// controllerCredential.
+    /// Create a practice lobby. Supply an empty object for the scripted course or exactly one
+    /// of `presetId` for an exercise, `mapId` for a built-in field or `preset` for a released
+    /// tournament stage. The controller must signal readiness to start. Returns arenaId,
+    /// hostWebsocketPath, controllerWebsocketPath and controllerCredential.
     pub async fn create_practice(&self, setup: &Value) -> Result<Value> {
         self.create_practice_with_grant(setup, None).await
     }

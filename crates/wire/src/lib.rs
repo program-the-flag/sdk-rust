@@ -1060,7 +1060,8 @@ pub enum GameEventKind {
     FlagDropped,
     /// A flag returned to its base.
     FlagReturned,
-    /// A team earned a point by carrying a flag home.
+    /// A team earned a point by bringing a flag home or jailing every opposing
+    /// unit in a two-team game. A jail-only score has no flag ID.
     Scored,
     /// Units and flags reset for another round.
     RoundReset,

@@ -2,7 +2,7 @@ mod support;
 
 use futures_util::{SinkExt, StreamExt};
 use program_the_flag_sdk::{
-    Client, ConnectOptions, Error,
+    Client, ConnectOptions, Error, Session,
     protocol::{
         ClientEnvelope, ClientMessage, ConfigureTeamPayload, ServerMessage, UnitInput,
         UnitInputsPayload,
@@ -69,6 +69,169 @@ async fn join(peer: &mut Peer, team: Option<&str>) {
     assert_eq!(join["payload"]["teamId"], json!(team));
     assert_eq!(join["payload"]["credential"], "fixture");
     reply(peer, "welcome", 10, json!({"connectionId":"test","role":role,"teamId":team.unwrap_or("player"),"phase":"lobby"})).await;
+}
+
+fn neutral(id: &str) -> UnitInput {
+    UnitInput {
+        unit_id: id.into(),
+        forward: 0.0,
+        lateral: -0.0,
+        turn: 0.0,
+    }
+}
+
+async fn assert_inputs(
+    session: &mut Session,
+    peer: &mut Peer,
+    rows: &[UnitInput],
+    expected: &[UnitInput],
+) {
+    let sequence = session.send_inputs(rows.to_vec()).await.unwrap();
+    let sent = command(peer).await;
+    assert_eq!(sent["type"], "unit_inputs");
+    assert_eq!(sent["sequence"], sequence);
+    assert_eq!(sent["payload"]["inputs"], json!(expected));
+}
+
+async fn connect_peer(
+    client: &Client,
+    listener: &TcpListener,
+    team: Option<&str>,
+) -> (Session, Peer) {
+    let (session, peer) = tokio::join!(client.connect(), async {
+        let mut peer = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        join(&mut peer, team).await;
+        peer
+    });
+    (session.unwrap(), peer)
+}
+
+#[tokio::test]
+async fn send_inputs_validates_before_omitting_owned_neutral_rows() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::controller(
+        format!("ws://{}", listener.local_addr().unwrap()),
+        "red",
+        "fixture",
+    );
+    let (mut session, mut peer) = connect_peer(&client, &listener, Some("red")).await;
+    let zeros = [neutral("red-runner-1")];
+    assert_inputs(&mut session, &mut peer, &zeros, &zeros).await;
+    peer.send(frame("keyframe")).await.unwrap();
+    let event = session.next_event().await.unwrap().unwrap();
+    let ServerMessage::StateSnapshot(mut snapshot) = event.message else {
+        panic!("snapshot")
+    };
+    assert_inputs(&mut session, &mut peer, &zeros, &[]).await;
+    assert_inputs(&mut session, &mut peer, &[], &[]).await;
+    let mut second = snapshot
+        .units
+        .iter()
+        .find(|u| u.team_id == "red")
+        .unwrap()
+        .clone();
+    second.id = "red-runner-2".into();
+    snapshot.units.push(second);
+    reply(&mut peer, "state_snapshot", 21, json!(snapshot)).await;
+    session.next_event().await.unwrap().unwrap();
+    let turn = UnitInput {
+        turn: 0.125,
+        ..neutral("red-runner-2")
+    };
+    let mixed = [zeros[0].clone(), turn.clone()];
+    for invalid in [
+        zeros[0].clone(),
+        neutral(" "),
+        UnitInput {
+            turn: f32::NAN,
+            ..turn.clone()
+        },
+    ] {
+        assert!(matches!(
+            session.send_inputs(vec![zeros[0].clone(), invalid]).await,
+            Err(Error::InvalidCommand(_))
+        ));
+    }
+    assert_eq!(session.send_inputs(mixed.to_vec()).await.unwrap(), 5);
+    assert_eq!(
+        command(&mut peer).await["payload"]["inputs"],
+        json!(&mixed[1..])
+    );
+    for other in ["blue-runner-1", "unknown"] {
+        let rows = [zeros[0].clone(), neutral(other)];
+        assert_inputs(&mut session, &mut peer, &rows, &rows).await;
+        let oversized = [zeros[0].clone(), turn.clone(), neutral(other)];
+        assert_inputs(&mut session, &mut peer, &oversized, &oversized).await;
+    }
+    reply(
+        &mut peer,
+        "match_config",
+        22,
+        json!({
+            "seed":1, "tickRateHz":30, "updateRateHz":20, "field":{"width":100,"height":60},
+            "flagsPerTeam":1, "teams":[], "roster":[]
+        }),
+    )
+    .await;
+    session.next_event().await.unwrap().unwrap();
+    assert_inputs(&mut session, &mut peer, &zeros, &zeros).await;
+    reply(&mut peer, "state_snapshot", 23, json!(snapshot)).await;
+    session.next_event().await.unwrap().unwrap();
+    assert_inputs(&mut session, &mut peer, &zeros, &[]).await;
+    session.close().await.unwrap();
+    let (mut session, mut peer) = connect_peer(&client, &listener, Some("red")).await;
+    assert_inputs(&mut session, &mut peer, &zeros, &zeros).await;
+}
+
+#[tokio::test]
+async fn send_inputs_keeps_neutral_rows_in_hosted_and_invited_local_practice() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hosted = Client::practice(format!("ws://{}", socket.local_addr().unwrap()), "fixture");
+    let (mut session, mut peer) = connect_peer(&hosted, &socket, None).await;
+    let mut snapshot = json!({"phase":"running", "scores":[], "teams":[], "flags":[], "units":[{
+        "id":"runner", "teamId":"player", "archetypeId":"runner", "position":{"x":0,"y":0},
+        "velocity":{"x":0,"y":0}, "rotation":0, "angularVelocity":0, "jailed":false
+    }]});
+    let rows = [neutral("runner")];
+    reply(&mut peer, "state_snapshot", 1, snapshot.clone()).await;
+    session.next_event().await.unwrap().unwrap();
+    assert_inputs(&mut session, &mut peer, &rows, &rows).await;
+
+    let client = Client::controller("", "red", "");
+    let listener = program_the_flag_sdk::local_practice::Listener::bind()
+        .await
+        .unwrap();
+    let (port, secret) = listener.code().split_once('.').unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let mut request = format!("ws://{address}/practice/{secret}")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", "https://programtheflag.dev".parse().unwrap());
+    let (session, mut peer) = tokio::join!(listener.accept(&client), async {
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut peer, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .unwrap();
+        assert_eq!(command(&mut peer).await["type"], "join");
+        reply(
+            &mut peer,
+            "welcome",
+            0,
+            json!({"connectionId":"test","role":"controller","teamId":"red","phase":"running"}),
+        )
+        .await;
+        peer
+    });
+    let mut session = session.unwrap();
+    snapshot["units"][0]["teamId"] = json!("red");
+    reply(&mut peer, "state_snapshot", 1, snapshot).await;
+    session.next_event().await.unwrap().unwrap();
+    assert_inputs(&mut session, &mut peer, &rows, &rows).await;
 }
 
 #[tokio::test]
@@ -211,6 +374,10 @@ async fn negotiates_events_and_sends_controller_commands() {
         for team in [Some("Équipe A"), None] {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut peer = accept_hdr_async(tcp, |req: &Request, mut response: Response| {
+                let query: Vec<_> = req.uri().query().unwrap().split('&').collect();
+                assert!(query.contains(&"asymmetricMaps=1"));
+                assert!(query.contains(&"diagonalJails=1"));
+                assert_eq!(query.contains(&"connectionMetrics=1"), team.is_some());
                 assert_eq!(req.headers()["x-ptf-controller-credential"], "fixture");
                 assert_eq!(
                     req.headers()

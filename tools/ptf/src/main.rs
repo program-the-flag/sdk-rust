@@ -16,6 +16,44 @@ fn err(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     message.into().into()
 }
 
+#[derive(Debug, PartialEq, serde::Deserialize)]
+pub struct Exercise {
+    id: String,
+    name: String,
+    description: String,
+    opponent: String,
+    side: String,
+    runners: u16,
+}
+
+static EXERCISES: std::sync::LazyLock<Vec<Exercise>> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../protocol/practice-presets.json"))
+        .expect("valid exercise catalog")
+});
+
+fn exercise(id: &str) -> Result<&'static Exercise> {
+    EXERCISES
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| err("Unknown preset. Run ptf practice list"))
+}
+
+fn selected_controller(path: Option<PathBuf>) -> Result<PathBuf> {
+    path.or_else(|| {
+        [
+            "bot/controller.rs",
+            "bot/controller.mjs",
+            "bot/Controller.java",
+            "bot.toml",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+    })
+    .or_else(|| profile::Settings::load().ok()?.current().bot.clone())
+    .ok_or_else(|| err("Select a bot with --controller PATH"))
+}
+
 #[derive(Parser)]
 #[command(version, about = "Play and host Program the Flag with your bot")]
 struct Options {
@@ -34,6 +72,13 @@ enum Command {
     Local(local::Options),
     /// Register or resume your team and launch its controller.
     Enter(enter::Enter),
+    /// List exercises or run a hosted preset with your controller.
+    Practice {
+        #[arg(value_parser = ["list"], required_unless_present = "preset", conflicts_with = "preset")]
+        action: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+    },
     /// Print the live hosted Practice summary as JSON.
     PracticeSummary {
         arena: String,
@@ -108,10 +153,18 @@ async fn main() {
 
 async fn run(options: Options) -> Result<()> {
     if let Some(Command::Local(local)) = options.command {
-        if local.bot.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        if local.preset.is_none()
+            && local.bot.is_empty()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
         {
             return tui::run_with_local(options.controller, Some(local)).await;
         }
+        let starter = if local.preset.is_some() {
+            Some(selected_controller(options.controller)?)
+        } else {
+            None
+        };
         let origin = profile::Settings::load()?.current().server.clone();
         let mut game = local::LocalMatch::new(&local, &origin).await?;
         if local.attach.is_none() {
@@ -119,8 +172,12 @@ async fn run(options: Options) -> Result<()> {
         }
         let (_keep, mut cancel) = tokio::sync::watch::channel(false);
         let work = async {
-            game.wait_lobby().await?;
             let journal = Journal::default();
+            if let Some(path) = starter {
+                game.launch_player(&path, &mut cancel, &journal).await?;
+            } else {
+                game.wait_lobby().await?;
+            }
             let mut cursor = 0;
             let mut teams = std::collections::BTreeSet::new();
             for entry in &local.bot {
@@ -162,23 +219,23 @@ async fn run(options: Options) -> Result<()> {
         return Ok(());
     }
     let mut tournament = None;
+    let mut hosted_preset = None;
     let command = match options.command {
+        Some(Command::Practice { preset, .. }) => {
+            let Some(id) = preset else {
+                for item in EXERCISES.iter() {
+                    println!("{}  {}  {}", item.id, item.name, item.description);
+                }
+                return Ok(());
+            };
+            hosted_preset = Some(exercise(&id)?);
+            BotCommand::Run {
+                manifest: selected_controller(options.controller)?,
+            }
+        }
         Some(Command::Bot { command }) => command,
         Some(Command::Enter(enter)) => {
-            let path = options
-                .controller
-                .or_else(|| {
-                    [
-                        "bot/controller.rs",
-                        "bot/controller.mjs",
-                        "bot/Controller.java",
-                        "bot.toml",
-                    ]
-                    .iter()
-                    .map(PathBuf::from)
-                    .find(|p| p.is_file())
-                })
-                .ok_or_else(|| err("Select a bot with --controller PATH"))?;
+            let path = selected_controller(options.controller)?;
             tournament = Some(enter);
             BotCommand::Run { manifest: path }
         }
@@ -238,48 +295,103 @@ async fn run(options: Options) -> Result<()> {
     };
     let interrupt = interrupt()?;
     tokio::pin!(interrupt);
-    let work = async {
-        bot.prepare(&journal, &mut cancel).await?;
-        if !launch {
-            println!("{} is ready", bot.name);
-            return Ok(());
-        }
-        let connection = if let Some(enter) = tournament {
-            enter.connection().await?
-        } else {
-            let role = match std::env::var("PTF_ROLE").as_deref() {
-                Ok("practice") => "practice",
-                Ok("tournament") => "tournament",
-                Ok("controller") | Err(_) => "controller",
-                _ => return Err(err("PTF_ROLE must be practice, tournament, or controller")),
+    let mut owned_practice = None;
+    let result = {
+        let work = async {
+            tokio::select! {
+                _ = &mut interrupt => return Ok(()),
+                result = bot.prepare(&journal, &mut cancel) => result?,
+            }
+            if !launch {
+                println!("{} is ready", bot.name);
+                return Ok(());
+            }
+            let connection = if let Some(item) = hosted_preset {
+                let (api, _, team_name) = tokio::select! {
+                    _ = &mut interrupt => return Ok(()),
+                    result = enter::account() => result?,
+                };
+                // Once creation starts, wait for the ID even if interrupted. Otherwise
+                // the server can allocate an arena that we have no way to release.
+                let arena = api
+                    .create_practice(&serde_json::json!({"presetId":item.id}))
+                    .await?;
+                let id = arena["arenaId"]
+                    .as_str()
+                    .ok_or("Missing arena ID")?
+                    .to_owned();
+                owned_practice = Some((api, id));
+                let (api, _) = owned_practice.as_ref().unwrap();
+                let url = api.websocket_url(
+                    arena["controllerWebsocketPath"]
+                        .as_str()
+                        .ok_or("Missing controller URL")?,
+                )?;
+                let credential = arena["controllerCredential"]
+                    .as_str()
+                    .ok_or("Missing credential")?;
+                println!(
+                    "Watch {}{}",
+                    api.origin(),
+                    arena["watchPath"].as_str().ok_or("Missing watch path")?
+                );
+                Connection {
+                    url,
+                    credential: Zeroizing::new(credential.into()),
+                    team_id: "player".into(),
+                    role: "practice",
+                    team_name,
+                }
+            } else if let Some(enter) = tournament {
+                tokio::select! {
+                    _ = &mut interrupt => return Ok(()),
+                    result = enter.connection() => result?,
+                }
+            } else {
+                let role = match std::env::var("PTF_ROLE").as_deref() {
+                    Ok("practice") => "practice",
+                    Ok("tournament") => "tournament",
+                    Ok("controller") | Err(_) => "controller",
+                    _ => return Err(err("PTF_ROLE must be practice, tournament, or controller")),
+                };
+                Connection {
+                    url: env_required("PTF_URL")?,
+                    credential: Zeroizing::new(env_required("PTF_CREDENTIAL")?),
+                    team_id: if role == "practice" {
+                        "player".into()
+                    } else {
+                        env_required("PTF_TEAM_ID")?
+                    },
+                    role,
+                    team_name: std::env::var("PTF_TEAM_NAME").unwrap_or_default(),
+                }
             };
-            Connection {
-                url: env_required("PTF_URL")?,
-                credential: Zeroizing::new(env_required("PTF_CREDENTIAL")?),
-                team_id: if role == "practice" {
-                    "player".into()
-                } else {
-                    env_required("PTF_TEAM_ID")?
-                },
-                role,
-                team_name: std::env::var("PTF_TEAM_NAME").unwrap_or_default(),
+            tokio::select! {
+                // Honor an interrupt received during creation before spawning the bot.
+                biased;
+                _ = &mut interrupt => Ok(()),
+                result = async {
+                    let mut process = bot.start(&connection, &journal)?;
+                    let status = process.wait().await?;
+                    if !status.success() {
+                        return Err(err(format!("Bot exited with {status}")));
+                    }
+                    Ok(())
+                } => result,
             }
         };
-        let mut process = bot.start(&connection, &journal)?;
-        let status = process.wait().await?;
-        if !status.success() {
-            return Err(err(format!("Bot exited with {status}")));
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => { report(); break result; }
+                _ = output.tick() => report(),
+            }
         }
-        Ok(())
     };
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            result = &mut work => { report(); return result; }
-            _ = output.tick() => report(),
-            _ = &mut interrupt => return Ok(()),
-        }
+    if let Some((api, id)) = owned_practice {
+        api.end_practice(&id).await?;
     }
+    result
 }
 
 fn interrupt() -> Result<impl std::future::Future<Output = ()>> {

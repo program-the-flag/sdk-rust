@@ -7,6 +7,7 @@ use std::{
     env,
     error::Error,
     f32::consts::PI,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,31 @@ fn controls(unit: &UnitState) -> UnitInput {
     }
 }
 
+// Keep the one-use code in the fragment so it stays out of HTTP requests.
+fn open_demo(origin: &str, code: &str) {
+    let page = format!("{origin}/how-to-play.html#demo");
+    let mut opener =
+        if let Some(browser) = env::var_os("PTF_DEMO_BROWSER").filter(|s| !s.is_empty()) {
+            Command::new(browser)
+        } else if cfg!(windows) {
+            let mut command = Command::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler");
+            command
+        } else if cfg!(target_os = "macos") {
+            Command::new("open")
+        } else {
+            Command::new("xdg-open")
+        };
+    match opener.arg(format!("{page}?rust={code}")).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(_) => eprintln!("Open {page} and choose Connect manually."),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // Listen on loopback and let the browser initiate pairing.
@@ -40,6 +66,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         env::var("PTF_LOCAL_ORIGIN").unwrap_or_else(|_| "https://programtheflag.dev".into());
     let listener = Listener::for_origin(&origin).await?;
     println!("Pairing code: {}", listener.code());
+    open_demo(&origin, listener.code());
     let client = Client::local_practice();
     let mut session = listener.accept(&client).await?;
     let mut ready = false;

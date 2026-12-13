@@ -104,30 +104,44 @@ impl Bot {
             } else {
                 "./gradlew"
             };
+            let rust_executable;
             let (build, launch) = match path.file_name().and_then(OsStr::to_str) {
                 Some("controller.mjs") => {
                     (vec![npm, "run", "check:bot"], vec!["node", "bot/run.mjs"])
                 }
+                Some("controller-build-your-bot.mjs") => (
+                    vec![npm, "run", "check:bot", "--", "--build-your-bot"],
+                    vec!["node", "bot/run.mjs", "--build-your-bot"],
+                ),
                 Some("Controller.java") => (
                     vec![gradle, "--no-daemon", "prepareBot"],
                     vec!["java", "-cp", "build/ptf-bot/*", "Starter"],
                 ),
-                Some("controller.rs") => (
-                    vec![
-                        "cargo",
-                        "build",
-                        "--locked",
-                        "--bin",
-                        "ptf-bot",
-                        "--target-dir",
-                        "target",
-                    ],
-                    vec![if cfg!(windows) {
-                        "./target/debug/ptf-bot.exe"
-                    } else {
-                        "./target/debug/ptf-bot"
-                    }],
+                Some("controller-build-your-bot.java") => (
+                    vec![gradle, "--no-daemon", "prepareBuildYourBot"],
+                    vec!["java", "-cp", "build/ptf-build-your-bot/*", "Starter"],
                 ),
+                Some(file @ ("controller.rs" | "controller-build-your-bot.rs")) => {
+                    let binary = if file == "controller.rs" {
+                        "ptf-bot"
+                    } else {
+                        "ptf-build-your-bot"
+                    };
+                    rust_executable =
+                        format!("./target/debug/{binary}{}", std::env::consts::EXE_SUFFIX);
+                    (
+                        vec![
+                            "cargo",
+                            "build",
+                            "--locked",
+                            "--bin",
+                            binary,
+                            "--target-dir",
+                            "target",
+                        ],
+                        vec![rust_executable.as_str()],
+                    )
+                }
                 _ => (vec![], vec![]),
             };
             if !launch.is_empty() {
@@ -175,12 +189,16 @@ impl Bot {
         };
         let mut command = Command::new(executable);
         command.current_dir(&self.cwd).args(&args[1..]);
-        // The account session is held by PlayerClient. Also strip inherited
-        // connection parameters so build steps never receive them.
-        for key in CONNECTION_ENV
-            .into_iter()
-            .chain(["PTF_LOCAL_INVITE", "PTF_LOCAL_ORIGIN"])
-        {
+        // Both subprocesses start without the CLI's sign-in and private game
+        // credentials. Only start() adds the selected connection back.
+        for key in CONNECTION_ENV.into_iter().chain([
+            "PTF_LOCAL_INVITE",
+            "PTF_LOCAL_ORIGIN",
+            "PTF_EMAIL",
+            "PTF_PASSWORD",
+            "PTF_EVENT_PASSWORD",
+            "PTF_MATCH_PASSWORD",
+        ]) {
             command.env_remove(key);
         }
         command

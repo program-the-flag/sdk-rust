@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PracticeField {
     Scripted,
+    Exercise(&'static crate::Exercise),
     Builtin {
         id: String,
         name: String,
@@ -43,6 +44,7 @@ pub enum PracticeField {
 impl PracticeField {
     fn label(&self) -> String {
         match self {
+            Self::Exercise(item) => item.name.clone(),
             Self::Scripted => "Scripted training course".into(),
             Self::Builtin { name, .. } => name.clone(),
             Self::Tournament { name, side, .. } => format!("{name} · side {}", side + 1),
@@ -60,6 +62,7 @@ impl PracticeField {
 
     fn setup(&self) -> Value {
         match self {
+            Self::Exercise(item) => json!({"presetId":item.id}),
             Self::Scripted => json!({}),
             Self::Builtin { id, .. } => json!({ "mapId": id }),
             Self::Tournament {
@@ -142,8 +145,8 @@ pub enum Action {
     Open(Page),
     LaunchPractice(PracticeField, bool),
     Local,
+    LocalExercise(&'static crate::Exercise),
     LocalLaunch(String),
-    LocalRestart(String),
     LocalStop(String),
     LocalWatch,
     LocalEnd,
@@ -191,7 +194,6 @@ impl Action {
             Self::Open(page) => page.needs_login(),
             Self::Local
             | Self::LocalLaunch(_)
-            | Self::LocalRestart(_)
             | Self::LocalStop(_)
             | Self::LocalWatch
             | Self::LocalEnd
@@ -523,6 +525,7 @@ impl App {
         } else if matches!(
             item.action,
             Action::LaunchPractice(_, false)
+                | Action::LocalExercise(_)
                 | Action::QuickPlay
                 | Action::Handover(_)
                 | Action::Follow(..)
@@ -865,8 +868,21 @@ impl App {
                 self.after_selection = None;
                 self.page = page;
             }
+            Action::LocalExercise(item) => {
+                if self.local.is_some() {
+                    return Err(err("Detach the current Local Practice session first"));
+                }
+                let path = self.manifest()?.to_path_buf();
+                self.open_local(crate::local::Options {
+                    preset: Some(item.id.clone()),
+                    ..Default::default()
+                })
+                .await?;
+                let game = self.local.as_mut().unwrap();
+                game.launch_player(&path, cancel, &self.journal).await?;
+            }
             Action::Local => self.open_local(Default::default()).await?,
-            Action::LocalLaunch(team) | Action::LocalRestart(team) => {
+            Action::LocalLaunch(team) => {
                 let local = self
                     .local
                     .as_mut()
@@ -1567,6 +1583,43 @@ fn after_cleanup(
 #[cfg(test)]
 mod menu_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exercises_follow_general_practice_options() {
+        let mut settings = Settings::default();
+        settings.current_mut().server = "http://127.0.0.1:1".into();
+        let mut app = App::with_settings(Journal::default(), None, settings).unwrap();
+        app.signed_in = true;
+        app.page = Page::Practice;
+        let view = app.cached_view().await;
+        assert_eq!(
+            view.items
+                .iter()
+                .take(4)
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Local Practice",
+                "Set up Online Practice",
+                "Obstacle Course",
+                "1v1"
+            ]
+        );
+        for item in view.items.into_iter().skip(2).take(2) {
+            let Action::Open(page) = item.action else {
+                panic!()
+            };
+            app.page = page;
+            let setup = app.cached_view().await;
+            let Action::LocalExercise(exercise) = setup.items[0].action else {
+                panic!()
+            };
+            let Action::LaunchPractice(ref field, false) = setup.items[1].action else {
+                panic!()
+            };
+            assert_eq!(field.setup(), json!({"presetId":exercise.id}));
+        }
+    }
 
     #[tokio::test]
     async fn practice_defaults_to_drills_and_keeps_field_during_bot_selection() {
