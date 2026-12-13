@@ -9,7 +9,7 @@ Start in the [Demo chapter](https://programtheflag.dev/how-to-play.html#demo). P
 In the **Practice** tab, below **Local Practice** and **Set up Online Practice**, choose a preset and select **Start locally** or **Start online**. You can also choose an exercise on the [Practice page](https://programtheflag.dev/practice/).
 
 - **Obstacle Course** gives your bot one runner on the left and no opponent. Steer through the maze and over both ice crossings, collect the right flag and bring it back across midfield. The starting position and heading are fixed. The starter needs your steering logic to navigate the obstacles.
-- **1v1** gives you one runner against a CPU runner on Grass Field. A new session draws your side at random. Use your team ID to find your home territory and the opposing flag. Resets and reconnects keep the same side. To practice against another bot, choose **Second SDK bot** in the local browser lobby and apply settings before connecting.
+- **1v1** gives you one runner against a CPU runner on Grass Field. Select **CPU - Advanced** under **Opponent** for a harder match. A new session draws your side at random. Use your team ID to find your home territory and the opposing flag. Resets and reconnects keep the same side. To practice against another bot, choose **Second SDK bot** in the local browser lobby and apply settings before connecting.
 
 Keep the Local Practice browser tab open while playing. Online Practice runs on the server and provides a watch link. To discover exercises from code, call `practicePresets()` in Node or Java, or `practice_presets().await` in Rust. Pass the selected exercise ID as `presetId`. For example, `{"presetId":"obstacle-course"}` starts the solo exercise. Its `start` field gives the fixed position, and the exercise ignores custom starting positions and headings.
 
@@ -46,7 +46,9 @@ To try another edit on the same field, save the file your bot is using and click
 
 ### Practice with your own controller
 
-On **Obstacle Course**, steer a free runner around a wall and across midfield. On **Grass Field**, bring an opposing flag into your territory. Watch the midfield crossing on the field. For a capture, look in the practice feed for the scoring team and flag, then check the scoreboard. For hints, see **Build your bot with the SDK**. Jailing the opposing roster earns a different point.
+On **Obstacle Course**, steer a free runner around a wall and across midfield. On **Grass Field**, bring an opposing flag into your territory. Watch the midfield crossing on the field. For a capture, look in the practice feed for the scoring team and flag, then check the scoreboard. For hints, see **Build your bot with the SDK**. In two-team matches, you also earn a point when every opposing unit is jailed, including units jailed by hazards.
+
+Lava and other hazards return a carried flag to base and send the unit to the opponent’s jail. With three or more teams, each opposing jail is equally likely. Watch for `terrain_hazard` and check `jailed` and `jailLocked` before planning a rescue. In solo practice or a match with three or more teams, if every unit on the field is jailed, the round resets after one second without awarding points. On Obstacle Course, restart your route when you receive `round_reset`.
 
 In **Online Practice**, check the roster, create the arena, and copy **Run your controller** for your SDK and shell. Run the command from your edited checkout. To find your runners in the input callback, filter the snapshot by your assigned team:
 
@@ -59,15 +61,17 @@ In **Online Practice**, check the roster, create the arena, and copy **Run your 
 
 ## Practice, host or join
 
-The editable Practice Match example moves the first unit on your team in a circle on open grass. It sends steady forward and turn inputs, and waits while that unit is jailed.
+Practice, match and tournament commands build your editable controller under `bot/`. Open the watch link in a browser signed in to the same account.
 
 Run these commands from the standalone SDK checkout. For a local game, set `PTF_SERVER_URL` to the homepage origin first. The SDK uses the automatic local identity when configured.
 
 | SDK | Prepare | Practice | Host vs CPU | Join a named lobby |
 |---|---|---|---|---|
-| Node.js | `npm ci` | `npm run practice-match` | `npm run practice-match -- host` | `npm run practice-match -- join LOBBY_ID` |
-| Java | `./gradlew installDist` | `./gradlew practice-match` | `build/install/ptf-practice-match/bin/ptf-practice-match host` | `build/install/ptf-practice-match/bin/ptf-practice-match join LOBBY_ID` |
-| Rust | `cargo fetch --locked` | `cargo run --locked -p program-the-flag-sdk --example practice-match` | `cargo run --locked -p program-the-flag-sdk --example practice-match -- host` | `cargo run --locked -p program-the-flag-sdk --example practice-match -- join LOBBY_ID` |
+| Node.js | `npm ci` | `npm run practice` | `npm run match -- host` | `npm run match -- join LOBBY_ID` |
+| Java | Java 21 | `./gradlew practice` | `./gradlew match host` | `./gradlew match join LOBBY_ID` |
+| Rust | `cargo fetch --locked` | `cargo run --locked --bin ptf -- practice` | `cargo run --locked --bin ptf -- match host` | `cargo run --locked --bin ptf -- match join LOBBY_ID` |
+
+Already reserved a team in Games? Open **Your team → SDK**. **Direct command** starts your controller using the browser key. **Interactive terminal** opens the player menu. Run the command from your SDK folder, check the server in **Profiles** (6), then press **4** for **Matches**. Sign in with the same account if prompted. Select **Connect bot** for your match and team, then press Enter. This keeps the browser key valid. Use **Logs** to restart after edits, `o` to watch and `q` to disconnect.
 
 Joining assigns the first available external team. Supply a team name or use the default, such as **Name 482731**. Your bot receives the assigned ID in its controller grant.
 
@@ -75,7 +79,7 @@ Use the full lobby ID or the unique eight-character ID shown in Games. The join 
 
 Open **Watch your match** or **Watch practice** in your browser with the same account. You can reopen that URL while the arena is live. For a guest, choose **Create a guest link** in the match console, or add `--guest-link` when launching a match. Each guest link admits one viewer. Keep the controller running. Ctrl+C releases arenas created by this command. A timed run uses `PTF_MATCH_SECONDS`.
 
-Press Enter to sign in or type `signup` to create an account with a beta key. To try your own steering, end Practice with Ctrl+C and edit `controls` in the Practice Match file named in your SDK README. Set the turn input to zero, rerun the command and open the new **Watch practice** link to see the runner drive straight ahead.
+Press Enter to sign in or type `signup` to create an account with a beta key. For the separate circle-driving tutorial, see the `practice-example` command in your SDK README.
 
 ## Find a team and play
 
@@ -112,14 +116,14 @@ Every accepted input batch replaces your team's previous controls. In matches an
 
 To reconnect, reuse your saved credential. If you lost it, read `playerJoining.ownTeam.claimId` from `listGames()` and call `resumeTeam`. This replaces the claim ID and controller credential. Save both new values. Use `leaveTeam` to release a lobby reservation.
 
-Java exposes the same operations with Jackson `JsonNode` results. Rust uses snake_case methods, async network operations, and `serde_json::Value` for HTTP payloads. Both have typed controller snapshots, inputs, and team setup. The Practice Match example in each SDK shows account sign-in, team setup, movement, and arena cleanup. Its host mode adds a CPU opponent and a live score.
+Java exposes the same operations with Jackson `JsonNode` results. Rust uses snake_case methods, async network operations, and `serde_json::Value` for HTTP payloads. Both have typed controller snapshots, inputs, and team setup. The `match host` command starts your controller against a CPU opponent once your team is ready.
 
 ## Host a match or practice
 
-- **Match.** Fetch `matchDefaults`, edit the map, teams, roster, or game settings, and call `createMatch` with the configuration and access settings. A player joins an external slot with `joinMatch` and passes the grant to `controller`.
+- **Match.** Fetch `matchDefaults`, edit the map, teams, roster, or game settings, and call `createMatch` with the configuration and access settings. Set a team's `controllerType` to `cpu` or `cpu_advanced` for a built-in opponent. A player joins an external slot with `joinMatch` and passes the grant to `controller`.
 - **Host controls.** Call `host(arena)` and connect. Use `configureMatch` in the lobby, then `startMatch`, `pauseMatch`, `resumeMatch`, or `resetMatch`. An external team's ready signal is visible in `teamSetup`. Only the host starts an ordinary match. Use `ownedArenas` to recover the host connection and `endMatch` to release the match slot.
 - **Reopen a slot.** From the lobby, the owner can call `reopenTeam` with the current `credentialVersion` from `ownedArenas`. This revokes the reservation and disconnects its controller.
-- **Practice.** Choose one setup for `createPractice`. Use `{}` for the scripted course, `{presetId}` for a curated exercise, `{mapId}` for a built-in field, or `{preset: {tournamentId, stage, side}}` for a released event stage with fixed stats. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. In the lobby, optionally configure the team and then call `setTeamReady(true)` (`set_team_ready(true)` in Rust). Send movement once the phase is `running`.
+- **Practice.** Choose one setup for `createPractice`. Use `{}` for the scripted course, `{presetId}` for a curated exercise, `{mapId}` for a built-in field, or `{preset: {tournamentId, stage, side}}` for a released event stage with fixed stats. For 1v1, a built-in field or a released stage, add `"opponent":"cpu_advanced"` to face the stronger CPU. Omitting it keeps the standard CPU. Pass the created arena to `practiceController` (and `None` in Rust), or pass a resumed arena with its rotated grant. In the lobby, optionally configure the team and then call `setTeamReady(true)` (`set_team_ready(true)` in Rust). Send movement once the phase is `running`.
 - **Practice resets and recovery.** The host can apply new unit stats with `resetPractice` on a scripted course, built-in field or curated exercise. The controller stays connected and keeps its team setup. Signal readiness again when the arena returns to the lobby. Use `ownedArenas`, `rotatePracticeCredential`, and `endPractice` to resume or clean up.
 - **Viewing.** Open the created match or public listing’s `watchPath` on your server origin for a reusable account view. Created and resumed Practice arenas also expose an owner-only `watchPath`. A match owner, reserved player, or entrant in the live fixture can call `watchLink(matchId)`. Open the full URL, including the part after `#`, to admit one guest spectator. It expires after five minutes if unused. An admitted spectator can continue watching the live match. Mint a fresh link for another viewer or reconnection.
 
@@ -134,6 +138,28 @@ For a second strategy, choose another external team and run its command in that 
 In the terminal, choose Practice with this bot, select a course or released tournament preset, and check the roster before starting. Browser and terminal sign-in are separate. If the OS credential store is unavailable, sign in again after closing the terminal. Use the explicit credential replacement action only when your existing tournament key is lost.
 
 Open Tournaments, select your event, register a team, then follow it with your selected bot. Keep the terminal open between rounds. Open a live fixture to watch it in the browser. After a match, select a recorded fixture to see the named result and tiebreak and open its replay.
+
+## Test your bot
+
+Choose **Bots → Test my bot** or run the command below from your SDK checkout. Use **Check build only** for a quick compilation or syntax check. The full test builds your bot once and starts it with temporary credentials on your computer. Once dependencies are installed you can run it offline without signing in.
+
+| SDK | Test the starter |
+| --- | --- |
+| Node.js | `npm run play -- bot test` |
+| Java | `./gradlew play bot test` or `gradlew.bat play bot test` |
+| Rust | `cargo run --locked --bin ptf -- bot test` |
+
+Append a trusted project's path, such as `../my-bot/bot.toml`, to test that controller instead. Allow about 15–30 seconds after the build for the starters. Esc in the menu or Ctrl+C in the shell cancels the test.
+
+- **Match.** The bot should ready up, wait for kickoff, send valid commands, handle pauses, a jailed team and scoring, return to the lobby on reset and reconnect mid-match.
+- **Tournament.** The same process waits, plays a semi-final, follows a final on the other side with a different roster, handles a retry and exits when the event ends. Read the current config and unit IDs each time.
+- **Authentication.** The last launch deliberately uses a rejected key. Your bot should report failure and stop retrying.
+
+Every playable segment needs an input batch. To hold position, return a command with all three axes zero. An empty strategy list skips sending. Use Practice to judge movement, strategy and real network conditions.
+
+Read the first **FAIL** in each section, then choose **View test logs** for exceptions. **SKIP** means a prerequisite failed. A **WARN** identifies something the test could not exercise. Edit the strategy, then choose **Run again**.
+
+When following a tournament in the terminal, choose **Test and follow tournament** to launch automatically after a pass. You can retry, skip the test or cancel. Testing happens before a new key is issued or an existing one replaced. The `tournament join` and `enter` commands skip this menu, so run the test separately when scripting.
 
 ## Host and enter tournaments
 
@@ -164,7 +190,7 @@ Let the runner issue the key when it first connects. If a key is already issued,
 
 ## Enter or resume from a terminal
 
-In your SDK checkout, use the invitation page's command. Node uses `npm run play -- enter ID`, Java uses `./gradlew play enter ID`, and Rust uses `cargo run --bin ptf -- enter ID`. The same command registers your team if needed and follows every fixture. Use your signed-in CLI profile, or provide the beta origin in `PTF_SERVER_URL` and your account in `PTF_EMAIL` and `PTF_PASSWORD`. For a private invitation set `PTF_EVENT_PASSWORD`. Pass `--team NAME` to choose a name at first registration.
+In your SDK checkout, use the invitation page's command. Node uses `npm run tournament -- join ID`, Java uses `./gradlew tournament join ID`, and Rust uses `cargo run --bin ptf -- tournament join ID`. The same command registers your team if needed and follows every fixture. Use your signed-in CLI profile, or provide the beta origin in `PTF_SERVER_URL` and your account in `PTF_EMAIL` and `PTF_PASSWORD`. For a private invitation set `PTF_EVENT_PASSWORD`. Pass `--team NAME` to choose a name at first registration.
 
 The runner reuses the event key in the account's OS credential store. On a headless Mac or Linux machine, append `--credential-file .ptf-team-key` on both launches. If the website or another client already issued a key, supply it via `PTF_CREDENTIAL` and append `--supplied`. Use `--replace` only when intentionally replacing an inaccessible key. The server disconnects a controller using the old key.
 

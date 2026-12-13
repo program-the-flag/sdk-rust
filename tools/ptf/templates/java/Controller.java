@@ -1,3 +1,5 @@
+// Edit inputs and optional setup here. The SDK runner handles lobby phases and reconnects.
+// From the SDK checkout, run ./gradlew play bot test ../my-bot/bot.toml after edits.
 import game.programtheflag.BotRunner;
 import game.programtheflag.Protocol;
 

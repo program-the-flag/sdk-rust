@@ -68,6 +68,21 @@ const CONNECTION_ENV: [&str; 5] = [
 ];
 
 impl Bot {
+    pub fn runner_hint(&self) -> &'static str {
+        match self.launch[0].as_str() {
+            "node" => {
+                "Node · Let runBot handle connections and phases. Edit setup and inputs in your strategy."
+            }
+            "java" => "Java · Use BotRunner.run with a Strategy for setup and inputs.",
+            path if path.contains("ptf-bot") || path.contains("ptf-build-your-bot") => {
+                "Rust · Implement Strategy and let runner::run manage the session."
+            }
+            _ => {
+                "Check the SDK bot contract for connection settings, readiness and tournament retries."
+            }
+        }
+    }
+
     pub fn practice_example() -> Result<Self> {
         let executable = std::env::current_exe()?;
         let root = executable
@@ -245,6 +260,7 @@ impl Bot {
 struct Output {
     lines: VecDeque<String>,
     status: Option<String>,
+    score: Option<String>,
     generation: u64,
     line_count: usize,
 }
@@ -253,6 +269,10 @@ struct Output {
 pub struct Journal(Arc<Mutex<Output>>);
 
 impl Journal {
+    pub fn clear(&self) {
+        *self.0.lock().expect("bot logs") = Output::default();
+    }
+
     pub fn log(&self, line: String) {
         let mut output = self.0.lock().expect("bot logs");
         let clean: String = line
@@ -296,7 +316,12 @@ impl Journal {
         let mut output = self.0.lock().expect("bot logs");
         output.generation += 1;
         output.status = None;
+        output.score = None;
         output.generation
+    }
+
+    pub fn score(&self) -> Option<String> {
+        self.0.lock().expect("bot logs").score.clone()
     }
 
     pub fn status(&self) -> Option<String> {
@@ -309,12 +334,19 @@ impl Journal {
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
             && value["version"] == 1
             && let Some(
-                event @ ("connected" | "ready" | "disconnected" | "waiting" | "error" | "complete"),
+                event @ ("score" | "connected" | "ready" | "disconnected" | "waiting" | "error"
+                | "complete"),
             ) = value["event"].as_str()
         {
             let mut output = self.0.lock().expect("bot logs");
             if output.generation == generation {
-                output.status = Some(event.into());
+                if event == "score" {
+                    output.score = value["scores"]
+                        .as_array()
+                        .map(|_| value["scores"].to_string());
+                } else {
+                    output.status = Some(event.into());
+                }
             }
         } else {
             self.log(line.to_owned());
@@ -366,8 +398,15 @@ impl Process {
 
     pub async fn wait(&mut self) -> Result<ExitStatus> {
         let status = std::pin::Pin::from(self.child.wait()).await?;
-        for reader in &mut self.readers {
-            let _ = tokio::time::timeout(Duration::from_millis(250), reader).await;
+        // The validator may observe an early exit before cleanup calls wait again.
+        while let Some(reader) = self.readers.last_mut() {
+            if tokio::time::timeout(Duration::from_millis(250), &mut *reader)
+                .await
+                .is_err()
+            {
+                reader.abort();
+            }
+            self.readers.pop();
         }
         Ok(status)
     }

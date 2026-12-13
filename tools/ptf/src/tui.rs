@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    app::{Action, App, Item, Page, TAB_LABELS, View},
+    app::{Action, App, Item, Page, TAB_LABELS, TestView, View},
     bot::Journal,
 };
 use ratatui::{
@@ -129,6 +129,7 @@ pub async fn run_with_local(
     let (requests, rx) = mpsc::channel(1);
     let (tx, mut updates) = mpsc::channel(16);
     let (cancel, signal) = watch::channel(false);
+    let validation = app.validation.clone();
     let worker = tokio::spawn(worker(app, rx, tx, signal));
     let mut ui = Ui {
         view: View {
@@ -214,7 +215,7 @@ pub async fn run_with_local(
                 _ => {}
             }
         }
-        terminal.draw(|frame| ui.draw(frame, &journal))?;
+        terminal.draw(|frame| ui.draw(frame, &journal, &validation))?;
         frames.tick().await;
     };
     worker.await?;
@@ -385,6 +386,17 @@ impl Ui {
             }
             return;
         }
+        if key.code == KeyCode::Esc
+            && let Page::Test(target, screen) = &self.view.page
+        {
+            let back = if *screen == TestView::Logs {
+                Page::Test(target.clone(), TestView::Results)
+            } else {
+                target.back()
+            };
+            self.send(Request::Select(Item::open(back)), tx, cancel);
+            return;
+        }
         if ctrl_c || key.code == KeyCode::Char('q') {
             self.send(Request::Perform(Action::Quit, vec![]), tx, cancel);
             return;
@@ -455,7 +467,16 @@ impl Ui {
         }
     }
 
-    fn draw(&mut self, frame: &mut Frame, journal: &Journal) {
+    fn draw(
+        &mut self,
+        frame: &mut Frame,
+        journal: &Journal,
+        validation: &crate::validation::Report,
+    ) {
+        let testing = self.busy
+            && validation
+                .running
+                .load(std::sync::atomic::Ordering::Relaxed);
         let form_height = if self.form.is_some() { 5 } else { 0 };
         let details_height = (self.view.details.len() as u16)
             .min(7)
@@ -516,7 +537,60 @@ impl Ui {
         .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_symbol("› ")
         .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-        if self.view.page == Page::Logs {
+        if testing
+            || matches!(
+                self.view.page,
+                Page::Test(_, TestView::Results | TestView::Logs)
+            )
+        {
+            let lines_area = if testing {
+                body
+            } else {
+                let [actions, output] = Layout::vertical([
+                    Constraint::Length((self.view.items.len() as u16 + 2).min(body.height / 2)),
+                    Constraint::Min(1),
+                ])
+                .areas(body);
+                frame.render_stateful_widget(menu, actions, &mut self.selection);
+                output
+            };
+            let logs = !testing && matches!(self.view.page, Page::Test(_, TestView::Logs));
+            let (title, mut lines) = if logs {
+                ("Test logs", validation.logs.lines())
+            } else {
+                ("Offline bot validation", validation.lines.lines())
+            };
+            if !logs {
+                let last = lines.pop();
+                lines.retain(|line| !line.starts_with("RUN   "));
+                lines.extend(last);
+            }
+            let width = usize::from(lines_area.width.saturating_sub(2).max(1));
+            let mut rows = Vec::new();
+            for line in lines {
+                let color = match line.split_whitespace().next() {
+                    Some("PASS") => Color::Green,
+                    Some("FAIL" | "Stopped") => Color::Red,
+                    Some("WARN") => Color::Yellow,
+                    Some("SKIP") => Color::Gray,
+                    _ => Color::Reset,
+                };
+                let chars = clean(&line).chars().collect::<Vec<_>>();
+                for chunk in chars.chunks(width) {
+                    rows.push(
+                        Line::from(chunk.iter().collect::<String>()).style(Style::new().fg(color)),
+                    );
+                }
+            }
+            let end = (rows.len() as u16).saturating_sub(lines_area.height.saturating_sub(2));
+            self.log_offset = if testing { 0 } else { self.log_offset.min(end) };
+            frame.render_widget(
+                Paragraph::new(Text::from(rows))
+                    .scroll((end - self.log_offset, 0))
+                    .block(Block::default().borders(Borders::ALL).title(title)),
+                lines_area,
+            );
+        } else if self.view.page == Page::Logs {
             let actions = (self.view.items.len() as u16 + 2)
                 .max(3)
                 .min(body.height / 2);
@@ -574,7 +648,9 @@ impl Ui {
                 .replace("Bot running", &format!("Bot {status}")),
             None => self.activity.clone(),
         };
-        let notice = if self.busy && self.notice.is_empty() {
+        let notice = if testing {
+            "Testing… · Esc cancels"
+        } else if self.busy && self.notice.is_empty() {
             "Working… · Esc cancels bot builds"
         } else {
             &self.notice

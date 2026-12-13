@@ -80,7 +80,8 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
     let tournament = invite.is_none()
         && (env::var("PTF_ROLE").as_deref() == Ok("tournament")
             || url.contains("/ws/v2/tournaments/"));
-    let client = if invite.is_none() && env::var("PTF_ROLE").as_deref() == Ok("practice") {
+    let client_is_practice = invite.is_none() && env::var("PTF_ROLE").as_deref() == Ok("practice");
+    let client = if client_is_practice {
         Client::practice(url, credential)
     } else {
         Client::controller(url, env::var("PTF_TEAM_ID")?, credential)
@@ -131,6 +132,10 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
         let mut lobby = LobbySetup::default();
         let mut interval = 1;
         let mut last_tick = None;
+        let mut period = Duration::ZERO;
+        let mut next_input = std::time::Instant::now();
+        let timed = env::var_os("PTF_MATCH_SECONDS").is_some();
+        let mut last_score = None;
         loop {
             let event = match session.next_event().await {
                 Ok(Some(event)) => event,
@@ -148,6 +153,8 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
             }
             match event.message {
                 ServerMessage::MatchConfig(config) => {
+                    period =
+                        Duration::from_secs_f64(1.0 / f64::from(config.max_input_rate_hz.max(1)));
                     interval = u64::from(
                         config
                             .tick_rate_hz
@@ -173,16 +180,31 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                     if last_tick
                         .is_none_or(|tick| event.tick < tick || event.tick - tick >= interval) =>
                 {
+                    if timed && last_score.as_ref() != Some(&state.scores) {
+                        println!(
+                            "PTF_STATUS {}",
+                            serde_json::json!({"version":1,"event":"score","scores":state.scores})
+                        );
+                        last_score = Some(state.scores.clone());
+                    }
+                    let now = std::time::Instant::now();
+                    if invite.is_none() && !tournament && !client_is_practice && now < next_input {
+                        continue;
+                    }
                     let inputs = strategy.inputs(&state, &context);
                     if !inputs.is_empty() {
                         session.send_inputs(inputs).await?;
+                        next_input = (next_input + period).max(now + period * 3 / 4);
                     }
                     last_tick = Some(event.tick);
                 }
                 // A running-state input may reach the server after a reset.
                 ServerMessage::Error(error)
                     if error.recoverable && error.code == "invalid_phase" => {}
-                ServerMessage::Error(error) if error.code != "rate_limited" => {
+                ServerMessage::Error(error) if error.code == "rate_limited" => {
+                    next_input = std::time::Instant::now() + period * 2;
+                }
+                ServerMessage::Error(error) => {
                     return Err(Error::Rejected(error).into());
                 }
                 _ => {}

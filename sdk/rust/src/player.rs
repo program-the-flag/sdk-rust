@@ -352,6 +352,17 @@ impl PlayerClient {
         )
         .await
     }
+    /// Get a terminal key for your disconnected team using its current claimId.
+    /// This replaces any previous terminal key and preserves the original controller key.
+    pub async fn connect_team(&self, id: &str, claim_id: &str) -> Result<Value> {
+        self.request(
+            Method::POST,
+            format!("matches/{}/player-team/connect", seg(id)?),
+            Some(json!({"claimId": claim_id})),
+            &[],
+        )
+        .await
+    }
     /// Recover your reservation using the match ID and current claimId. Save the returned replacement
     /// claimId and credential for subsequent calls.
     pub async fn resume_team(&self, id: &str, claim_id: &str) -> Result<Value> {
@@ -425,6 +436,8 @@ impl PlayerClient {
     /// of `presetId` for an exercise, `mapId` for a built-in field or `preset` for a released
     /// tournament stage. The controller must signal readiness to start. Returns arenaId,
     /// hostWebsocketPath, controllerWebsocketPath and controllerCredential.
+    /// For 1v1, a built-in field or a released stage, set `opponent` to `cpu_advanced`
+    /// for a stronger opponent. The default is `cpu`.
     pub async fn create_practice(&self, setup: &Value) -> Result<Value> {
         self.create_practice_with_grant(setup, None).await
     }

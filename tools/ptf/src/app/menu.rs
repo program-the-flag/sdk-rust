@@ -61,7 +61,10 @@ impl App {
                 Action::Open(Page::RunningMatch(id.clone())),
             ));
         } else {
-            items.push(Item::new("Play against CPU", Action::QuickPlay));
+            items.push(Item::new(
+                "Play against CPU",
+                Action::QuickPlay(ControllerType::Cpu),
+            ));
         }
         let practice = Item::new("Practice with this bot", Action::Practice);
         if self.manifest().is_ok() {
@@ -80,6 +83,17 @@ impl App {
         if self.signed_in {
             items.push(Item::new("Logout", Action::Logout).confirm());
         }
+    }
+
+    fn opponent_item(&self) -> Item {
+        Item::new(
+            if self.advanced_practice {
+                "Opponent · CPU - Advanced (switch to CPU)"
+            } else {
+                "Opponent · CPU (switch to CPU - Advanced)"
+            },
+            Action::ToggleOpponent,
+        )
     }
 
     fn selected_bot_label(&self) -> Option<String> {
@@ -133,9 +147,10 @@ impl App {
                 if let Ok(path) = self.manifest() {
                     details.push(format!("Selected bot  {}", path.display()));
                     items.push(Item::new(
-                        "Build and validate selected bot",
-                        Action::CheckBot,
+                        "Test my bot",
+                        Action::TestBot(TestTarget::Standalone),
                     ));
+                    items.push(Item::new("Check build only", Action::CheckBot));
                 } else {
                     details.push(
                         "Create a controller with ptf bot init --sdk node|java|rust <directory>."
@@ -147,6 +162,63 @@ impl App {
                         .fields([field("Path to bot.toml", "")]),
                 );
                 self.bot_items(items);
+            }
+            Page::Test(target, screen) => {
+                let restart = *target == TestTarget::Restart;
+                let standalone = *target == TestTarget::Standalone;
+                if *screen == TestView::Logs {
+                    details.push("Validation logs · isolated from your live bot".into());
+                    items.push(Item::new(
+                        "Back to results",
+                        Action::Open(Page::Test(target.clone(), TestView::Results)),
+                    ));
+                    return Ok(());
+                }
+                if *screen == TestView::Offer {
+                    details.push("Test your bot before launching?".into());
+                    details.push(
+                        "Check a match, reconnects and tournament progression offline.".into(),
+                    );
+                    details.push(
+                        "Usually 15–30 seconds after the build. Esc cancels the test.".into(),
+                    );
+                    if matches!(target, TestTarget::Follow(_, true)) {
+                        details.push(
+                            "Launching will replace the old key and disconnect its controller."
+                                .into(),
+                        );
+                    }
+                } else {
+                    details.push("Bot validation · PgUp/PgDn to scroll".into());
+                }
+                let run = if standalone {
+                    "Run again"
+                } else if restart {
+                    "Test and restart"
+                } else {
+                    "Test and follow tournament"
+                };
+                items.push(Item::new(run, Action::TestBot(target.clone())));
+                if !standalone {
+                    items.push(Item::new(
+                        if restart {
+                            "Restart without testing"
+                        } else {
+                            "Follow without testing"
+                        },
+                        Action::SkipTest(target.clone()),
+                    ));
+                }
+                if *screen == TestView::Results {
+                    items.push(Item::new(
+                        "View test logs",
+                        Action::Open(Page::Test(target.clone(), TestView::Logs)),
+                    ));
+                }
+                items.push(Item::new(
+                    if standalone { "Back" } else { "Cancel" },
+                    Action::Open(target.back()),
+                ));
             }
             Page::Local => {
                 if let Some(local) = &self.local {
@@ -168,7 +240,11 @@ impl App {
                             slot
                         } else {
                             let status = if team.cpu {
-                                "CPU"
+                                if team.controller_type.as_deref() == Some("cpu_advanced") {
+                                    "CPU - Advanced"
+                                } else {
+                                    "CPU"
+                                }
                             } else if !team.connected {
                                 "Disconnected"
                             } else if team.ready {
@@ -245,6 +321,8 @@ impl App {
                     item.runners,
                     if item.opponent == "none" {
                         "Solo"
+                    } else if self.advanced_practice {
+                        "vs CPU - Advanced"
                     } else {
                         "vs CPU"
                     },
@@ -258,6 +336,9 @@ impl App {
                     "Start online",
                     Action::LaunchPractice(PracticeField::Exercise(item), false),
                 ));
+                if item.opponent == "cpu" {
+                    items.push(self.opponent_item());
+                }
                 items.push(
                     Item::new("Change bot", Action::SelectBot)
                         .fields([field("Starter controller or bot.toml", "")]),
@@ -295,6 +376,9 @@ impl App {
                     "Start with example bot",
                     Action::LaunchPractice(field.clone(), true),
                 ));
+                if field.competitive() {
+                    items.push(self.opponent_item());
+                }
             }
             Page::Practice => {
                 items.push(Item::new("Local Practice", Action::Local));
@@ -391,11 +475,15 @@ impl App {
                         field("Local match name", "My match"),
                         field("Visibility (public/private)", "public"),
                         secret("Private password"),
-                        field("Opponent (cpu/external)", "cpu"),
+                        field("Opponent (cpu/cpu_advanced/external)", "cpu"),
                         field("Time limit in minutes (optional)", ""),
                         field("Match config JSON path (optional)", ""),
                         field("Units per team (optional)", ""),
                     ]));
+                    items.push(Item::new(
+                        "Play against CPU - Advanced",
+                        Action::QuickPlay(ControllerType::CpuAdvanced),
+                    ));
                     self.host_items(false, items);
                     let arenas = self.api.owned_arenas().await?;
                     for arena in entries(&arenas)
@@ -427,12 +515,17 @@ impl App {
                 let mut count = 0;
                 for game in entries(&games).filter(|game| game["gameType"] == "match") {
                     let id = string(game, "gameId")?.to_owned();
+                    let opponent = match game["playerJoining"]["cpuOpponent"].as_str() {
+                        Some("cpu_advanced") => " · CPU - Advanced",
+                        Some("cpu") => " · CPU",
+                        _ => "",
+                    };
                     if let Page::Lobby(target) = &self.page {
                         if *target != id {
                             continue;
                         }
                         details.push(format!(
-                            "{} match · {id} · {}",
+                            "{} match{opponent} · {id} · {}",
                             value(game, "visibility"),
                             value(&game["playerJoining"], "phase")
                         ));
@@ -444,10 +537,22 @@ impl App {
                     }
                     let joining = &game["playerJoining"];
                     if let Some(claim) = joining["ownTeam"]["claimId"].as_str() {
+                        let name = value(&joining["ownTeam"], "name");
+                        let action = |replace| Action::ConnectClaim {
+                            id: id.clone(),
+                            claim: claim.into(),
+                            replace,
+                        };
+                        if joining["ownTeam"]["connected"] != true {
+                            items.push(Item::new(
+                                format!("Connect bot · {id} · {name}"),
+                                action(false),
+                            ));
+                        }
                         items.push(
                             Item::new(
-                                format!("Recover {} · {id}", value(&joining["ownTeam"], "name")),
-                                Action::RecoverClaim(id.clone(), claim.into()),
+                                format!("Recover · replace key and disconnect bot · {id} · {name}"),
+                                action(true),
                             )
                             .confirm(),
                         );
@@ -463,8 +568,10 @@ impl App {
                     if entries(&joining["openTeams"]).len() > 0 {
                         let private = game["joinPath"].is_string();
                         let lock = if private { " · password required" } else { "" };
-                        let mut join =
-                            Item::new(format!("Join match · {id}{lock}"), Action::Join(id.clone()));
+                        let mut join = Item::new(
+                            format!("Join match{opponent} · {id}{lock}"),
+                            Action::Join(id.clone()),
+                        );
                         join.fields.push(field("Team name (optional)", ""));
                         if private {
                             join.fields.push(secret("Match password"));
@@ -553,6 +660,11 @@ impl App {
                 self.tournament_menu(id, details, items);
             }
             Page::Logs => {
+                if let Some(active) = &self.active
+                    && let Target::Match { id, .. } = &active.target
+                {
+                    details.push(format!("Match {id} · {}", active.connection.team_name));
+                }
                 self.bot_items(items);
                 if let Some(id) = self.followed_event() {
                     self.event_log_items(id, details, items);

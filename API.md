@@ -59,6 +59,7 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | Method | When to use it |
 | --- | --- |
 | `join_match` | Reserve the first open external team in a match lobby using an optional display name and the private match password if required. Returns teamId, name, claimId, controllerWebsocketPath and credential. |
+| `connect_team` | Get a terminal key for your disconnected team using its current claimId. This replaces any previous terminal key and preserves the original controller key. |
 | `resume_team` | Recover your reservation using the match ID and current claimId. Save the returned replacement claimId and credential for subsequent calls. |
 | `leave_team` | Release your lobby reservation using the match ID and current claimId. Success has an empty response body. |
 | `match_defaults` | Fetch the complete default match configuration, including field, teams, roster and rates. Use it as the starting configuration for a new match. |
@@ -74,7 +75,7 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | `practice_maps` | List available built-in fields with their IDs and display names. |
 | `practice_roster_size` | Preview runners per team. Pass an optional (tournament ID, stage index, side index) and private unlock grant. |
 | `create_practice_with_grant` | Create Practice with a private tournament stage and its unlock grant. |
-| `create_practice` | Create a practice lobby with `{}` or exactly one of `presetId`, `mapId` or `preset`. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and controllerCredential. |
+| `create_practice` | Create a practice lobby with `{}` or exactly one of `presetId`, `mapId` or `preset`. Add `"opponent":"cpu_advanced"` for a harder 1v1, built-in field or released stage. The controller must signal readiness to start. Returns arenaId, hostWebsocketPath, controllerWebsocketPath and controllerCredential. |
 | `rotate_practice_credential` | Replace the owned practice arena's controller key. Pass the returned credential and the owned arena to the practice controller factory. |
 | `end_practice` | Close the practice arena identified by arenaId and release the owner's slot. Success has an empty response body. |
 
@@ -146,5 +147,6 @@ Open `protocol` in rustdoc for the full index of configuration types, enums, mes
 
 - **Steering.** `UnitInput` identifies one roster unit. All three axes are finite values from −1 to 1. Positive forward accelerates along its facing, positive lateral accelerates toward its local right, and positive turn rotates clockwise. Batch distinct owned units in a single command.
 - **State.** `StateSnapshot` contains the phase, scores, team connections, units and flags at the event tick. `UnitState` positions use field units, velocities use field units per second, and heading uses radians. World X increases right and Y down. A heading of zero faces right. Use the optional carrying flag ID on a unit or the optional carrier ID on a flag to track possession.
+- **Hazards.** A unit that enters hazardous terrain returns any carried flag to base and goes to an opposing jail. With three or more teams each opposing jail is equally likely. The `terrain_hazard` event marks the impact point. The usual jail lock and rescue rules apply. If all units are jailed in solo practice or a match with three or more teams, expect a `round_reset` after one second without a score.
 - **Setup.** `UnitSetup` uses actual snapshot unit IDs. A starting position is a world-space center inside team territory. An optional starting rotation sets the heading in radians, clockwise from positive X. `ConfigureTeamPayload` can update the team name or selected units. Changing setup clears lobby readiness.
 - **Replies.** `AckPayload` identifies the accepted sequence. For inputs it also gives the earliest eligible simulation tick. A newer batch from the same team can supersede the inputs before that tick. `PongPayload` echoes the ping nonce. An absent countdown in `ScoreBreakPayload` clears the score-break display.

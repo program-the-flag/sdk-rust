@@ -39,6 +39,9 @@ pub struct Options {
     /// Open a curated exercise with your selected controller.
     #[arg(long, conflicts_with_all = ["attach","config","bot"])]
     pub preset: Option<String>,
+    /// Use CPU - Advanced for a competitive preset.
+    #[arg(long, requires = "preset")]
+    pub advanced: bool,
     /// Preload a hosted match configuration JSON file in the browser.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -55,6 +58,8 @@ pub struct Team {
     pub id: String,
     pub name: String,
     pub cpu: bool,
+    #[serde(rename = "controllerType")]
+    pub controller_type: Option<String>,
     pub connected: bool,
     pub ready: bool,
     invite: Option<String>,
@@ -119,7 +124,13 @@ impl LocalMatch {
             Listener::for_origin(&origin).await?
         };
         let query = if let Some(id) = &options.preset {
-            format!("?preset={}", crate::exercise(id)?.id)
+            let item = crate::exercise(id, options.advanced)?;
+            let opponent = if options.advanced {
+                "&opponent=cpu_advanced"
+            } else {
+                ""
+            };
+            format!("?preset={}{opponent}", item.id)
         } else {
             String::new()
         };

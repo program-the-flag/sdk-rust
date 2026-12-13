@@ -1,9 +1,11 @@
 mod app;
 mod bot;
 mod enter;
+mod hosted;
 mod local;
 mod profile;
 mod tui;
+mod validation;
 
 use bot::{Bot, Connection, Journal, Sdk, env_required};
 use clap::{Parser, Subcommand};
@@ -31,11 +33,15 @@ static EXERCISES: std::sync::LazyLock<Vec<Exercise>> = std::sync::LazyLock::new(
         .expect("valid exercise catalog")
 });
 
-fn exercise(id: &str) -> Result<&'static Exercise> {
-    EXERCISES
+fn exercise(id: &str, advanced: bool) -> Result<&'static Exercise> {
+    let item = EXERCISES
         .iter()
         .find(|item| item.id == id)
-        .ok_or_else(|| err("Unknown preset. Run ptf practice list"))
+        .ok_or_else(|| err("Unknown preset. Run ptf practice list"))?;
+    if advanced && item.opponent == "none" {
+        return Err(err("Solo exercises have no opponent"));
+    }
+    Ok(item)
 }
 
 fn selected_controller(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -72,12 +78,21 @@ enum Command {
     Local(local::Options),
     /// Register or resume your team and launch its controller.
     Enter(enter::Enter),
-    /// List exercises or run a hosted preset with your controller.
+    /// Host or join an ordinary match with your controller.
+    #[command(subcommand)]
+    Match(hosted::Match),
+    /// Register or resume a tournament team.
+    #[command(subcommand)]
+    Tournament(Tournament),
+    /// Run hosted Practice, list exercises, or choose a preset.
     Practice {
-        #[arg(value_parser = ["list"], required_unless_present = "preset", conflicts_with = "preset")]
+        #[arg(value_parser = ["list"], conflicts_with = "preset")]
         action: Option<String>,
         #[arg(long)]
         preset: Option<String>,
+        /// Use CPU - Advanced on Grass Field or in a competitive preset.
+        #[arg(long, conflicts_with = "action")]
+        advanced: bool,
     },
     /// Print the live hosted Practice summary as JSON.
     PracticeSummary {
@@ -90,6 +105,12 @@ enum Command {
         #[command(subcommand)]
         command: BotCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum Tournament {
+    /// Register or resume a team and follow its fixtures.
+    Join(enter::Enter),
 }
 
 #[derive(Subcommand)]
@@ -108,6 +129,11 @@ enum BotCommand {
     Check {
         #[arg(default_value = "bot.toml")]
         manifest: PathBuf,
+    },
+    /// Test the selected bot through an offline match and tournament
+    Test {
+        /// Starter controller or trusted bot.toml
+        path: Option<PathBuf>,
     },
     /// Build and launch using PTF_URL, PTF_CREDENTIAL and related environment settings
     Run {
@@ -160,7 +186,8 @@ async fn run(options: Options) -> Result<()> {
         {
             return tui::run_with_local(options.controller, Some(local)).await;
         }
-        let starter = if local.preset.is_some() {
+        let starter = if let Some(id) = &local.preset {
+            exercise(id, local.advanced)?;
             Some(selected_controller(options.controller)?)
         } else {
             None
@@ -219,22 +246,59 @@ async fn run(options: Options) -> Result<()> {
         return Ok(());
     }
     let mut tournament = None;
-    let mut hosted_preset = None;
+    let mut hosted = None;
     let command = match options.command {
-        Some(Command::Practice { preset, .. }) => {
-            let Some(id) = preset else {
+        Some(Command::Practice {
+            action,
+            preset,
+            advanced,
+        }) => {
+            if action.is_some() {
                 for item in EXERCISES.iter() {
                     println!("{}  {}  {}", item.id, item.name, item.description);
                 }
                 return Ok(());
-            };
-            hosted_preset = Some(exercise(&id)?);
+            }
+            let preset = preset
+                .as_deref()
+                .map(|id| exercise(id, advanced))
+                .transpose()?
+                .map(|e| e.id.as_str());
+            hosted = Some(hosted::Mode::Practice { preset, advanced });
             BotCommand::Run {
                 manifest: selected_controller(options.controller)?,
             }
         }
+        Some(Command::Match(action)) => {
+            hosted = Some(hosted::Mode::Match(action));
+            BotCommand::Run {
+                manifest: selected_controller(options.controller)?,
+            }
+        }
+        Some(Command::Bot {
+            command: BotCommand::Test { path },
+        }) => {
+            let path = selected_controller(path.or(options.controller))?;
+            let report = validation::Report {
+                console: true,
+                ..Default::default()
+            };
+            let (tx, mut cancel) = tokio::sync::watch::channel(false);
+            let stop = interrupt()?;
+            tokio::spawn(async move {
+                stop.await;
+                let _ = tx.send(true);
+            });
+            let result = report.run(&path, &mut cancel).await;
+            if result.is_err() {
+                for line in report.logs.lines() {
+                    eprintln!("{line}");
+                }
+            }
+            return result.map(|_| ());
+        }
         Some(Command::Bot { command }) => command,
-        Some(Command::Enter(enter)) => {
+        Some(Command::Enter(enter) | Command::Tournament(Tournament::Join(enter))) => {
             let path = selected_controller(options.controller)?;
             tournament = Some(enter);
             BotCommand::Run { manifest: path }
@@ -272,6 +336,7 @@ async fn run(options: Options) -> Result<()> {
             );
             return Ok(());
         }
+        BotCommand::Test { .. } => unreachable!(),
         BotCommand::Check { manifest } => (manifest, false),
         BotCommand::Run { manifest } => (manifest, true),
     };
@@ -295,54 +360,23 @@ async fn run(options: Options) -> Result<()> {
     };
     let interrupt = interrupt()?;
     tokio::pin!(interrupt);
-    let mut owned_practice = None;
-    let result = {
+    {
         let work = async {
             tokio::select! {
                 _ = &mut interrupt => return Ok(()),
                 result = bot.prepare(&journal, &mut cancel) => result?,
             }
             if !launch {
-                println!("{} is ready", bot.name);
+                println!(
+                    "Build check passed for {}. Run bot test to check gameplay.",
+                    bot.name
+                );
                 return Ok(());
             }
-            let connection = if let Some(item) = hosted_preset {
-                let (api, _, team_name) = tokio::select! {
-                    _ = &mut interrupt => return Ok(()),
-                    result = enter::account() => result?,
-                };
-                // Once creation starts, wait for the ID even if interrupted. Otherwise
-                // the server can allocate an arena that we have no way to release.
-                let arena = api
-                    .create_practice(&serde_json::json!({"presetId":item.id}))
-                    .await?;
-                let id = arena["arenaId"]
-                    .as_str()
-                    .ok_or("Missing arena ID")?
-                    .to_owned();
-                owned_practice = Some((api, id));
-                let (api, _) = owned_practice.as_ref().unwrap();
-                let url = api.websocket_url(
-                    arena["controllerWebsocketPath"]
-                        .as_str()
-                        .ok_or("Missing controller URL")?,
-                )?;
-                let credential = arena["controllerCredential"]
-                    .as_str()
-                    .ok_or("Missing credential")?;
-                println!(
-                    "Watch {}{}",
-                    api.origin(),
-                    arena["watchPath"].as_str().ok_or("Missing watch path")?
-                );
-                Connection {
-                    url,
-                    credential: Zeroizing::new(credential.into()),
-                    team_id: "player".into(),
-                    role: "practice",
-                    team_name,
-                }
-            } else if let Some(enter) = tournament {
+            if let Some(mode) = hosted {
+                return hosted::run(mode, &bot, &journal, &mut interrupt).await;
+            }
+            let connection = if let Some(enter) = tournament {
                 tokio::select! {
                     _ = &mut interrupt => return Ok(()),
                     result = enter.connection() => result?,
@@ -370,14 +404,7 @@ async fn run(options: Options) -> Result<()> {
                 // Honor an interrupt received during creation before spawning the bot.
                 biased;
                 _ = &mut interrupt => Ok(()),
-                result = async {
-                    let mut process = bot.start(&connection, &journal)?;
-                    let status = process.wait().await?;
-                    if !status.success() {
-                        return Err(err(format!("Bot exited with {status}")));
-                    }
-                    Ok(())
-                } => result,
+                result = hosted::run_bot(&bot, &journal, connection, 0) => result,
             }
         };
         tokio::pin!(work);
@@ -387,11 +414,7 @@ async fn run(options: Options) -> Result<()> {
                 _ = output.tick() => report(),
             }
         }
-    };
-    if let Some((api, id)) = owned_practice {
-        api.end_practice(&id).await?;
     }
-    result
 }
 
 fn interrupt() -> Result<impl std::future::Future<Output = ()>> {
@@ -408,4 +431,43 @@ fn interrupt() -> Result<impl std::future::Future<Output = ()>> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_commands_require_the_right_mode_and_arguments() {
+        for args in [
+            "practice",
+            "practice list",
+            "practice --preset 1v1",
+            "practice --advanced",
+            "practice --preset 1v1 --advanced",
+            "match host --guest-link",
+            "match host --advanced",
+            "match join ab123456 --replace",
+            "tournament join cup --team Owls --supplied",
+        ] {
+            Options::try_parse_from(std::iter::once("ptf").chain(args.split_whitespace())).unwrap();
+        }
+        for args in [
+            "practice list --advanced",
+            "match join ab123456 --advanced",
+            "practice host",
+            "practice join ab123456",
+            "match",
+            "match join",
+            "match host --replace",
+            "tournament join",
+            "tournament join cup --replace --supplied",
+        ] {
+            assert!(
+                Options::try_parse_from(std::iter::once("ptf").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+    }
 }

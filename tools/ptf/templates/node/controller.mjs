@@ -1,3 +1,5 @@
+// Edit inputs and optional setup here. The SDK runner handles lobby phases and reconnects.
+// From the SDK checkout, run npm run play -- bot test ../my-bot/bot.toml after edits.
 // Replace this strategy with your bot's decisions.
 export function inputs(state, { teamId }) {
   return state.units.filter(unit => unit.teamId === teamId && !unit.jailed)

@@ -5,6 +5,7 @@ pub(super) struct MatchReadout {
     player_id: String,
     player_name: String,
     cpu: Option<(String, String)>,
+    advanced: bool,
     ready: bool,
     tick_rate: u16,
     tick: u64,
@@ -18,6 +19,7 @@ impl MatchReadout {
             player_id: connection.team_id.clone(),
             player_name: connection.team_name.clone(),
             cpu: None,
+            advanced: false,
             ready: false,
             tick_rate: 0,
             tick: 0,
@@ -35,10 +37,14 @@ impl MatchReadout {
                 if let Some(name) = setup.and_then(|team| team.name.as_ref()) {
                     self.player_name.clone_from(name);
                 }
+                self.advanced = config
+                    .teams
+                    .iter()
+                    .any(|t| t.controller_type == ControllerType::CpuAdvanced);
                 self.cpu = config
                     .teams
                     .iter()
-                    .find(|t| t.controller_type == ControllerType::Cpu)
+                    .find(|t| t.controller_type.is_cpu())
                     .map(|t| (t.id.clone(), t.name.clone()));
             }
             ServerMessage::StateSnapshot(state) => {
@@ -83,8 +89,13 @@ impl MatchReadout {
             ),
             format!("Your team  {}", self.player_name),
             format!(
-                "Opponent   {} (CPU)",
-                self.cpu.as_ref().map_or("Opponent", |(_, name)| name)
+                "Opponent   {} ({})",
+                self.cpu.as_ref().map_or("Opponent", |(_, name)| name),
+                if self.advanced {
+                    "CPU - Advanced"
+                } else {
+                    "CPU"
+                }
             ),
             format!("Score      {score}   ·   Game time  {clock}"),
             format!(
@@ -98,7 +109,11 @@ impl MatchReadout {
 }
 
 impl App {
-    pub(super) async fn quick_play(&mut self, cancel: &mut watch::Receiver<bool>) -> Result<()> {
+    pub(super) async fn quick_play(
+        &mut self,
+        controller: ControllerType,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         if self.host.is_some() {
             return Err(err(
                 "Detach from the current host console before starting a CPU match",
@@ -110,7 +125,7 @@ impl App {
             return Err(err("Quick play requires a two-team default match"));
         };
         player.controller_type = ControllerType::External;
-        cpu.controller_type = ControllerType::Cpu;
+        cpu.controller_type = controller;
         let arena = self
             .api
             .create_match(

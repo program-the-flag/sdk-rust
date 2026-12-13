@@ -1,10 +1,10 @@
-//! Noninteractive player commands use the same profile and event grants as the TUI.
+//! Command-line sign-in and tournament entry share the TUI profile and event grants.
 use crate::{Result, bot::Connection, err, profile};
 use program_the_flag_sdk::player::{PlayerClient, PlayerError};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::Write,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -31,19 +31,50 @@ pub(crate) async fn account() -> Result<(PlayerClient, String, String)> {
     let profile = settings.current();
     let api =
         PlayerClient::new(&env::var("PTF_SERVER_URL").unwrap_or_else(|_| profile.server.clone()))?;
-    let email = env::var("PTF_EMAIL").unwrap_or_else(|_| profile.email.clone());
+    let mut email = env::var("PTF_EMAIL").unwrap_or_else(|_| profile.email.clone());
     if api.account().await?["signedIn"] == true {
         return Ok((api, email, profile.team.clone()));
     }
     if let Ok(password) = env::var("PTF_PASSWORD") {
         api.login(&email, &password).await?;
     } else {
-        let session = profile::entry(&api.origin(), &email, "account")?
-            .get_password()
-            .map_err(|_| err("Sign in using the player menu or set PTF_EMAIL and PTF_PASSWORD."))?;
-        api.import_session(Some(&session))?;
+        if !email.is_empty()
+            && let Ok(entry) = profile::entry(&api.origin(), &email, "account")
+            && let Ok(session) = entry.get_password()
+        {
+            api.import_session(Some(&session))?;
+            if api.account().await?["signedIn"] == true {
+                return Ok((api, email, profile.team.clone()));
+            }
+            api.import_session(None)?;
+        }
+        eprintln!("Server {}", api.origin());
+        let signup = prompt("Sign in [Enter] or create an account [signup]: ", false)? == "signup";
+        email = prompt("Email: ", false)?;
+        let password = Zeroizing::new(prompt("Password: ", true)?);
+        if signup {
+            api.signup(&email, &password, &prompt("Beta key: ", true)?)
+                .await?;
+        } else {
+            api.login(&email, &password).await?;
+        }
     }
     Ok((api, email, profile.team.clone()))
+}
+
+fn prompt(label: &str, secret: bool) -> Result<String> {
+    eprint!("{label}");
+    io::stderr().flush()?;
+    if secret && io::stdin().is_terminal() {
+        return Ok(rpassword::read_password()?);
+    }
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Err(err(
+            "Sign in using the player menu or set PTF_EMAIL and PTF_PASSWORD.",
+        ));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
 fn read_file(path: &Path) -> Result<Option<String>> {
@@ -165,6 +196,7 @@ impl Enter {
                 g
             }
         };
+        println!("Tournament: {}/tournaments/{}", api.origin(), self.id);
         Ok(Connection {
             url: api.websocket_url(&target)?,
             credential: Zeroizing::new(

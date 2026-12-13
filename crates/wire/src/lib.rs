@@ -155,7 +155,7 @@ pub struct MatchConfig {
     /// Maximum input batches per second per controller, across all its units.
     #[serde(default = "default_max_input_rate_hz")]
     pub max_input_rate_hz: u16,
-    /// Seconds after a tag before the unit becomes eligible for a jailbreak.
+    /// Seconds of active play after a tag or hazard before a prisoner can move or be rescued.
     #[serde(default = "default_jail_lock_seconds")]
     pub jail_lock_seconds: u16,
     /// Playable rectangular field dimensions in world units.
@@ -234,7 +234,7 @@ pub enum SymmetryAxis {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[serde(from = "SavedMapHome")]
 pub struct MapHome {
-    /// Rectangle holding opponents tagged by this team.
+    /// Rectangle holding opponents jailed by tags or hazards.
     pub jail: Rect,
     /// Flags and their positions on the field.
     pub flags: Vec<MapFlag>,
@@ -385,9 +385,16 @@ pub enum ControllerType {
     External,
     /// The server runs this team's built-in controller.
     Cpu,
+    /// Coordinated, predictive opponent running on the same simulation.
+    CpuAdvanced,
 }
 
 impl ControllerType {
+    /// Both built-in controllers reserve the slot and provide their own inputs.
+    pub fn is_cpu(&self) -> bool {
+        matches!(self, Self::Cpu | Self::CpuAdvanced)
+    }
+
     /// True for a team waiting for an external program to control it.
     pub fn is_external(&self) -> bool {
         *self == Self::External
@@ -410,7 +417,7 @@ pub struct TeamConfig {
     pub color: String,
     /// Team's home rectangle, where its free units can tag opponents and return flags.
     pub territory: Rect,
-    /// Rectangle holding opponents tagged by this team.
+    /// Rectangle holding opponents jailed by tags or hazards.
     pub jail: Rect,
     /// Flags and their positions on the field.
     pub flags: Vec<FlagConfig>,
@@ -560,7 +567,7 @@ pub struct TerrainEffect {
     pub max_speed_multiplier: f32,
     /// Velocity damping coefficient on this surface, per second.
     pub linear_damping: f32,
-    /// Whether entering this surface triggers the terrain hazard rule.
+    /// Whether this surface returns carried flags and sends units to an opposing jail, chosen uniformly when there are multiple opponents.
     #[serde(default)]
     pub hazard: bool,
 }
@@ -985,7 +992,7 @@ pub struct UnitState {
     pub angular_velocity: f32,
     /// Whether the unit is currently imprisoned.
     pub jailed: bool,
-    /// Whether the post-tag lock still prevents a jailbreak for this unit.
+    /// Whether the jail lock still prevents movement and rescue after a tag or hazard.
     #[serde(default)]
     pub jail_locked: bool,
     /// Carried flag's ID, or null when the unit carries none.
@@ -1067,7 +1074,7 @@ pub enum GameEventKind {
     Scored,
     /// Units and flags reset for another round.
     RoundReset,
-    /// A unit triggered a hazardous surface.
+    /// A hazard sent a unit to an opposing jail. The event position is the impact point.
     TerrainHazard,
     /// The arena is approaching its expiry time.
     ArenaExpiring,

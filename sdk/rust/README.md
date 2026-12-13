@@ -10,23 +10,29 @@ cargo run --locked -p program-the-flag-sdk --example how-to-play-demo
 
 The command opens the demo in your default browser and pairs automatically. Allow local network access if prompted. If needed, choose **Connect manually** in the SDK tab and paste the pairing code from your terminal. The bot joins, signals ready, picks up the flag, brakes, turns, and accelerates home. Edit the strategy in `sdk/rust/examples/how-to-play-demo.rs`. When testing on another origin, use the command shown on that page.
 
-## 2. Run a practice match
+## 2. Try the circle-driving tutorial
 
 From the same checkout, start a private hosted Practice arena. For a local server, set `PTF_SERVER_URL` to its origin first.
 
 ```sh
-cargo run --locked -p program-the-flag-sdk --example practice-match
+cargo run --locked -p program-the-flag-sdk --example practice-example
 ```
 
-Sign in when prompted and open **Watch practice** in a browser signed into the same account. The first unit circles on open grass. Press Ctrl+C to end the arena. In `controls` in `sdk/rust/examples/practice-match.rs`, change the turn input from `0.75` to `0.0`. Run the command again and open its new watch link to see the runner accelerate straight ahead.
+Sign in when prompted and open **Watch practice** in a browser signed into the same account. The first unit circles on open grass. Press Ctrl+C to end the arena. In `controls` in `sdk/rust/examples/practice-example.rs`, change the turn input from `0.75` to `0.0`. Run the command again and open its new watch link to see the runner accelerate straight ahead.
 
 ## Play with your own controller
 
+After editing your strategy, run `cargo run --locked --bin ptf -- bot test` or choose **Bots → Test my bot**. The [offline check](PLAYER_GUIDE.md#test-your-bot) runs the actual controller through a match and tournament, including resets, disconnects and a new roster. Append the path to a trusted `bot.toml` to test a separate project.
+
+Run `cargo run --locked --bin ptf -- practice` to start hosted Practice on Grass Field with your edited bot. The CLI uses your active profile or `PTF_SERVER_URL` and prompts for sign-in when needed.
+
 Edit `bot/controller.rs` in the standalone checkout and run `cargo run --bin ptf` to open the player TUI with your bot selected. Choose **Play against CPU** for a default match with a live score and clock, or **Practice with this bot** to choose a scripted course, built-in map, or released tournament preset. Sign in, review your controller and roster, then start Practice. Choose **Watch in browser** to see it run.
+
+Already reserved a team in Games? In the player menu, check the server under **Profiles** (6), then press **4** for **Matches**. Sign in with the same account and select **Connect bot** for your match and team. Press Enter to start the bot. Your browser key stays valid.
 
 In **Practice**, choose **Obstacle Course** or **1v1**, then **Start locally** or **Start online**. See [Practice exercises](PLAYER_GUIDE.md#practice-exercises). Run `cargo run --locked --bin ptf -- practice list` for IDs, `cargo run --locked --bin ptf -- practice --preset 1v1` for hosted play or `cargo run --locked --bin ptf -- local --preset obstacle-course` for browser-hosted play. The player API exposes `practice_presets()`. Supply the chosen ID as `presetId` when creating Practice.
 
-For an official tournament, run `cargo run --locked --bin ptf -- enter TOURNAMENT_ID` from this checkout. The command builds your edited starter, registers or resumes your team, and waits for fixtures. For headless sign-in or a team key already issued by the website, see the [tournament launch instructions](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal).
+For an official tournament, run `cargo run --locked --bin ptf -- tournament join TOURNAMENT_ID` from this checkout. The command builds your edited starter, registers or resumes your team, and waits for fixtures. For headless sign-in or a team key already issued by the website, see the [tournament launch instructions](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal).
 
 Your starter receives each fixture's resolved terrain and roster through `context.config.as_ref()`. Use the current unit radius for wall clearance when planning a route. [Read the fixture map](BOT_CONTRACT.md#read-the-fixture-map).
 
@@ -37,8 +43,8 @@ Your starter receives each fixture's resolved terrain and roster through `contex
 For a local game, set `PTF_SERVER_URL` to the origin of the player's homepage. Run `cargo fetch --locked` from this checkout, then choose a journey.
 
 ```sh
-cargo run --locked -p program-the-flag-sdk --example practice-match -- host
-cargo run --locked -p program-the-flag-sdk --example practice-match -- join LOBBY_ID
+cargo run --locked --bin ptf -- match host
+cargo run --locked --bin ptf -- match join LOBBY_ID
 ```
 
 Join accepts the full ID or the unique eight-character ID in Games and obtains a fresh team key. To play again, run the same controller with the new ID. For an existing reservation, Games provides a command with your private environment. Pass `--replace` only to revoke its current key and disconnect its bot. Set `PTF_TEAM_NAME` for a custom team name and `PTF_MATCH_PASSWORD` for a private lobby. See [player workflows](PLAYER_GUIDE.md).
@@ -56,7 +62,7 @@ and secure `wss://` endpoints. The TLS backend uses the platform trust store.
 
 ## Browser-local Practice
 
-Sign in and open [Local Practice](https://programtheflag.dev/practice/local/). Choose your map and configure external or CPU teams, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and run the complete command from this checkout. It runs your strategy in `bot/controller.rs`. Allow local-network access, then click **Start match** in the browser. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
+Sign in and open [Local Practice](https://programtheflag.dev/practice/local/). Select a map and choose **External**, **CPU** or **CPU - Advanced** for each team, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and run the complete command from this checkout. It runs your strategy in `bot/controller.rs`. Allow local-network access, then click **Start match** in the browser. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
 
 ## Run the example
 
@@ -179,6 +185,12 @@ Nonzero commands for jailed units stay in the batch. The SDK keeps every
 row in Practice, while awaiting a roster snapshot after connecting or
 reconfiguration, and for oversized batches or unknown and opposing IDs.
 Duplicate IDs and invalid axes still fail locally before filtering.
+
+## Hosted CPU teams
+
+A team's `controller_type` defaults to `ControllerType::External`. A host can
+choose `ControllerType::Cpu` or `ControllerType::CpuAdvanced` in the lobby.
+Both reject external joins with `cpu_team` and record their inputs in replays.
 
 ## Build and test
 

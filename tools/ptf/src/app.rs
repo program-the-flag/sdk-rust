@@ -60,6 +60,14 @@ impl PracticeField {
         }
     }
 
+    fn competitive(&self) -> bool {
+        match self {
+            Self::Scripted => false,
+            Self::Exercise(item) => item.opponent == "cpu",
+            Self::Builtin { .. } | Self::Tournament { .. } => true,
+        }
+    }
+
     fn setup(&self) -> Value {
         match self {
             Self::Exercise(item) => json!({"presetId":item.id}),
@@ -73,7 +81,32 @@ impl PracticeField {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum TestTarget {
+    Standalone,
+    Follow(String, bool),
+    Restart,
+}
+
+impl TestTarget {
+    pub fn back(&self) -> Page {
+        match self {
+            Self::Follow(id, _) => Page::Tournament(id.clone()),
+            Self::Restart => Page::Logs,
+            Self::Standalone => Page::Bots,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TestView {
+    Offer,
+    Results,
+    Logs,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Page {
+    Test(TestTarget, TestView),
     Main,
     Profiles,
     Bots,
@@ -118,6 +151,7 @@ impl Page {
     }
     pub fn tab(&self) -> usize {
         let parent = match self {
+            Self::Test(target, _) => return target.back().tab(),
             Self::Lobby(_) | Self::RunningMatch(_) => &Self::Matches,
             Self::Local | Self::PracticeSetup(_) | Self::PracticeFields => &Self::Practice,
             Self::Tournament(_) | Self::Fixtures(_) | Self::Fixture(..) => &Self::Tournaments,
@@ -159,6 +193,8 @@ pub enum Action {
     Team,
     SelectBot,
     CheckBot,
+    TestBot(TestTarget),
+    SkipTest(TestTarget),
     Practice,
     RecoverPractice(Value),
     Stop,
@@ -166,9 +202,14 @@ pub enum Action {
     Leave,
     EndPractice(String),
     Join(String),
-    RecoverClaim(String, String),
+    ConnectClaim {
+        id: String,
+        claim: String,
+        replace: bool,
+    },
     CreateMatch,
-    QuickPlay,
+    QuickPlay(ControllerType),
+    ToggleOpponent,
     WatchInBrowser(String),
     Attach(Value),
     Host(HostCommand),
@@ -203,6 +244,8 @@ impl Action {
             | Self::Team
             | Self::SelectBot
             | Self::CheckBot
+            | Self::TestBot(TestTarget::Standalone | TestTarget::Restart)
+            | Self::SkipTest(TestTarget::Restart)
             | Self::Stop
             | Self::Detach
             | Self::Restart
@@ -319,10 +362,12 @@ pub struct App {
     settings: Settings,
     api: PlayerClient,
     signed_in: bool,
+    advanced_practice: bool,
     pending: Option<Item>,
     after_selection: Option<Item>,
     prompt: Option<Item>,
     pub journal: Journal,
+    pub validation: crate::validation::Report,
     page: Page,
     host: Option<Host>,
     active: Option<ActiveBot>,
@@ -379,7 +424,9 @@ impl App {
             api: PlayerClient::new(&settings.current().server)?,
             settings,
             journal,
+            validation: Default::default(),
             signed_in: false,
+            advanced_practice: false,
             pending: None,
             after_selection: None,
             prompt: None,
@@ -526,11 +573,11 @@ impl App {
             item.action,
             Action::LaunchPractice(_, false)
                 | Action::LocalExercise(_)
-                | Action::QuickPlay
+                | Action::QuickPlay(_)
                 | Action::Handover(_)
                 | Action::Follow(..)
                 | Action::Join(_)
-                | Action::RecoverClaim(_, _)
+                | Action::ConnectClaim { .. }
         ) && self.manifest().is_err()
         {
             self.page = Page::Bots;
@@ -874,6 +921,7 @@ impl App {
                 }
                 let path = self.manifest()?.to_path_buf();
                 self.open_local(crate::local::Options {
+                    advanced: self.advanced_practice && item.opponent == "cpu",
                     preset: Some(item.id.clone()),
                     ..Default::default()
                 })
@@ -1017,7 +1065,10 @@ impl App {
             Action::CheckBot => {
                 let bot = Bot::load(self.manifest()?)?;
                 bot.prepare(&self.journal, cancel).await?;
-                return Ok(format!("{} is ready", bot.name));
+                return Ok(format!(
+                    "Build check passed for {}. Choose Test my bot to check gameplay.",
+                    bot.name
+                ));
             }
             Action::Practice => {
                 self.page = Page::PracticeSetup(PracticeField::Scripted);
@@ -1032,9 +1083,13 @@ impl App {
                 let grant = field
                     .preset()
                     .and_then(|(id, _, _)| self.event_grants.get(id));
+                let mut setup = field.setup();
+                if self.advanced_practice && field.competitive() {
+                    setup["opponent"] = json!(ControllerType::CpuAdvanced);
+                }
                 let arena = self
                     .api
-                    .create_practice_with_grant(&field.setup(), grant.map(|v| v.as_str()))
+                    .create_practice_with_grant(&setup, grant.map(|v| v.as_str()))
                     .await?;
                 let id = string(&arena, "arenaId")?.to_owned();
                 let result = self
@@ -1087,29 +1142,18 @@ impl App {
                 }
             }
             Action::Restart => {
-                let active = self
-                    .active
-                    .as_ref()
-                    .ok_or_else(|| err("There is no bot session to restart"))?;
-                let bot = match &active.manifest {
-                    Some(path) => Bot::load(path)?,
-                    None => Bot::practice_example()?,
-                };
-                // Keep the current bot connected until the new build is ready.
-                bot.prepare(&self.journal, cancel).await?;
-                if *cancel.borrow() {
-                    return Err(err("Restart cancelled"));
+                if self.followed_event().is_some() {
+                    self.page = Page::Test(TestTarget::Restart, TestView::Offer);
+                } else {
+                    return self
+                        .validate_or_launch(TestTarget::Restart, false, cancel)
+                        .await;
                 }
-                self.stop().await;
-                let active = self.active.as_mut().expect("bot session");
-                active.process = Some(bot.start(&active.connection, &self.journal)?);
-                active.focus_watch = true;
-                active.launch_deadline = None;
             }
             Action::Leave => {
                 let Some(Target::Match { id, claim }) = self.active.as_ref().map(|bot| &bot.target)
                 else {
-                    return Err(err("No local reservation. Recover your team from Matches."));
+                    return Err(err("No local reservation. Choose Connect bot in Matches."));
                 };
                 let (id, claim) = (id.clone(), claim.clone());
                 self.stop().await;
@@ -1154,9 +1198,13 @@ impl App {
                 }
                 self.watch_url = self.api.watch_link(&id).await.ok().map(Into::into);
             }
-            Action::RecoverClaim(id, claim) => {
+            Action::ConnectClaim { id, claim, replace } => {
                 let (bot, manifest) = self.prepared(cancel).await?;
-                let grant = self.api.resume_team(&id, &claim).await?;
+                let grant = if replace {
+                    self.api.resume_team(&id, &claim).await?
+                } else {
+                    self.api.connect_team(&id, &claim).await?
+                };
                 let claim = string(&grant, "claimId")?.to_owned();
                 let team_name = grant["name"]
                     .as_str()
@@ -1174,8 +1222,12 @@ impl App {
                     false,
                 )?;
                 self.watch_url = self.api.watch_link(&id).await.ok().map(Into::into);
+                if !replace {
+                    self.page = Page::Logs;
+                }
             }
-            Action::QuickPlay => self.quick_play(cancel).await?,
+            Action::QuickPlay(controller) => self.quick_play(controller, cancel).await?,
+            Action::ToggleOpponent => self.advanced_practice = !self.advanced_practice,
             Action::CreateMatch => {
                 let duration = if get(4).is_empty() {
                     None
@@ -1192,7 +1244,8 @@ impl App {
                     let team_type = match get(3).trim() {
                         "" | "cpu" => "cpu",
                         "external" => "external",
-                        _ => return Err(err("Opponent must be cpu or external")),
+                        "cpu_advanced" => "cpu_advanced",
+                        _ => return Err(err("Opponent must be cpu, cpu_advanced or external")),
                     };
                     config["teams"][0]["controllerType"] = json!(ControllerType::External);
                     config["teams"][1]["controllerType"] = json!(team_type);
@@ -1284,58 +1337,12 @@ impl App {
                     .await?;
             }
             Action::Follow(id, replace) => {
-                let (bot, manifest) = self.prepared(cancel).await?;
-                let state = self.api.participation(&id).await?;
-                if !matches!(state["status"].as_str(), Some("waiting" | "playable")) {
-                    return Err(err(
-                        "Your tournament run has finished. Open the fixture results.",
-                    ));
-                }
-                let kind = format!("event:{id}");
-                let saved = if replace {
-                    None
-                } else {
-                    self.event_credentials.get(&id).cloned().or_else(|| {
-                        self.key(&kind)
-                            .and_then(|entry| entry.get_password())
-                            .ok()
-                            .map(Zeroizing::new)
-                    })
-                };
-                let grant = if let Some(saved) = saved {
-                    serde_json::from_str(&saved)?
-                } else {
-                    match self.api.tournament_credential(&id, replace).await {
-                        Err(PlayerError::Api { code, .. })
-                            if code == "credential_already_issued" =>
-                        {
-                            return Err(err(
-                                "A key already exists. Choose Replace lost credential to revoke it and issue a new one.",
-                            ));
-                        }
-                        result => result?,
-                    }
-                };
-                let team_name = self
-                    .api
-                    .tournament(&id, self.event_grants.get(&id).map(|g| g.as_str()))
-                    .await
-                    .ok()
-                    .and_then(|event| event["myTeam"]["name"].as_str().map(str::to_owned))
-                    .unwrap_or_else(name);
-                let connection = self.connection(&grant, &grant, "tournament", team_name)?;
-                let secret = Zeroizing::new(serde_json::to_string(&grant)?);
-                self.event_credentials.insert(id.clone(), secret.clone());
-                let persisted = self
-                    .key(&kind)
-                    .and_then(|entry| entry.set_password(&secret))
-                    .is_ok();
-                self.launch(bot, manifest, connection, Target::Tournament(id), false)?;
-                if !persisted {
-                    return Ok(
-                        "Bot launched. Tournament key is only available for this session.".into(),
-                    );
-                }
+                self.ensure_bot_stopped()?;
+                self.page = Page::Test(TestTarget::Follow(id, replace), TestView::Offer);
+            }
+            Action::TestBot(target) => return self.validate_or_launch(target, true, cancel).await,
+            Action::SkipTest(target) => {
+                return self.validate_or_launch(target, false, cancel).await;
             }
             Action::EventWatch(id, stage, index, match_id) => {
                 self.watch_url = None;
@@ -1416,6 +1423,120 @@ impl App {
             Action::Quit => self.stop().await,
         }
         Ok("Done".into())
+    }
+
+    async fn validate_or_launch(
+        &mut self,
+        target: TestTarget,
+        test: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<String> {
+        // Restart the original session's project even if the player selected a different bot since.
+        let manifest = match &target {
+            TestTarget::Restart => self
+                .active
+                .as_ref()
+                .ok_or_else(|| err("There is no bot session to restart"))?
+                .manifest
+                .clone(),
+            _ => {
+                self.ensure_bot_stopped()?;
+                Some(self.manifest()?.to_owned())
+            }
+        };
+        let bot = if test {
+            self.page = Page::Test(target.clone(), TestView::Results);
+            let path = manifest
+                .as_deref()
+                .ok_or_else(|| err("Select your own bot to test"))?;
+            let bot = self.validation.run(path, cancel).await?;
+            if target == TestTarget::Standalone {
+                return Ok("Bot validation passed".into());
+            }
+            bot
+        } else {
+            let bot = match &manifest {
+                Some(path) => Bot::load(path)?,
+                None => Bot::practice_example()?,
+            };
+            bot.prepare(&self.journal, cancel).await?;
+            bot
+        };
+        if *cancel.borrow() {
+            return Err(err("Launch cancelled"));
+        }
+        if matches!(self.page, Page::Test(..)) {
+            self.page = target.back();
+        }
+        match target {
+            TestTarget::Standalone => return Err(err("Choose a tournament before following it.")),
+            TestTarget::Restart => {
+                self.stop().await;
+                let active = self.active.as_mut().expect("bot session");
+                active.process = Some(bot.start(&active.connection, &self.journal)?);
+                active.focus_watch = true;
+                active.launch_deadline = None;
+            }
+            TestTarget::Follow(id, replace) => {
+                let state = self.api.participation(&id).await?;
+                if !matches!(state["status"].as_str(), Some("waiting" | "playable")) {
+                    return Err(err(
+                        "Your tournament run has finished. Open the fixture results.",
+                    ));
+                }
+                let kind = format!("event:{id}");
+                let saved = if replace {
+                    None
+                } else {
+                    self.event_credentials.get(&id).cloned().or_else(|| {
+                        self.key(&kind)
+                            .and_then(|entry| entry.get_password())
+                            .ok()
+                            .map(Zeroizing::new)
+                    })
+                };
+                let grant = if let Some(saved) = saved {
+                    serde_json::from_str(&saved)?
+                } else {
+                    match self.api.tournament_credential(&id, replace).await {
+                        Err(PlayerError::Api { code, .. })
+                            if code == "credential_already_issued" =>
+                        {
+                            return Err(err(
+                                "A key already exists. Choose Replace lost credential to revoke it and issue a new one.",
+                            ));
+                        }
+                        result => result?,
+                    }
+                };
+                let team_name = self
+                    .api
+                    .tournament(&id, self.event_grants.get(&id).map(|g| g.as_str()))
+                    .await
+                    .ok()
+                    .and_then(|event| event["myTeam"]["name"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| self.settings.current().team.clone());
+                let connection = self.connection(&grant, &grant, "tournament", team_name)?;
+                let secret = Zeroizing::new(serde_json::to_string(&grant)?);
+                self.event_credentials.insert(id.clone(), secret.clone());
+                let persisted = self
+                    .key(&kind)
+                    .and_then(|entry| entry.set_password(&secret))
+                    .is_ok();
+                self.launch(bot, manifest, connection, Target::Tournament(id), false)?;
+                if !persisted {
+                    return Ok(
+                        "Bot launched. Tournament key is only available for this session.".into(),
+                    );
+                }
+            }
+        }
+        Ok(if test {
+            "Tests passed. Bot launched."
+        } else {
+            "Bot launched."
+        }
+        .into())
     }
 
     async fn host_command(&mut self, command: HostCommand, config_path: &str) -> Result<()> {
@@ -1523,7 +1644,7 @@ fn access(visibility: &str, password: &str) -> Result<Value> {
     }
 }
 
-fn resolve_lobby(games: &Value, origin: &str, input: &str) -> Result<String> {
+pub(crate) fn resolve_lobby(games: &Value, origin: &str, input: &str) -> Result<String> {
     let input = input.trim();
     let path = if input.contains("://") {
         let path = input
@@ -1585,6 +1706,101 @@ mod menu_tests {
     use super::*;
 
     #[tokio::test]
+    async fn offline_test_needs_no_login_and_failure_keeps_tournament_choices() {
+        let path = tempfile::tempdir().unwrap().path().join("missing.toml");
+        let mut app =
+            App::with_settings(Journal::default(), Some(path), Settings::default()).unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        app.page = Page::Bots;
+        let item = app.cached_view().await.items.remove(0);
+        assert_eq!(item.label, "Test my bot");
+        assert!(
+            app.select(item, &mut cancel)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Project error")
+        );
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.page,
+            Page::Test(TestTarget::Standalone, TestView::Results)
+        );
+        assert_eq!(app.page.tab(), Page::Bots.tab());
+
+        app.signed_in = true;
+        for replace in [false, true] {
+            let target = TestTarget::Follow("cup".into(), replace);
+            app.perform(Action::Follow("cup".into(), replace), &[], &mut cancel)
+                .await
+                .unwrap();
+            assert_eq!(app.page, Page::Test(target.clone(), TestView::Offer));
+            assert_eq!(app.page.tab(), Page::Tournaments.tab());
+            let offer = app.cached_view().await;
+            assert_eq!(offer.items.len(), 3);
+            assert!(offer.items[0].action == Action::TestBot(target.clone()));
+            assert!(offer.items[1].action == Action::SkipTest(target.clone()));
+            assert!(offer.items[2].action == Action::Open(Page::Tournament("cup".into())));
+            assert!(
+                app.select(offer.items[0].clone(), &mut cancel)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(app.page, Page::Test(target.clone(), TestView::Results));
+            let results = app.cached_view().await;
+            assert!(results.items[0].action == Action::TestBot(target.clone()));
+            assert!(results.items[1].action == Action::SkipTest(target));
+            assert!(app.active.is_none());
+            assert!(app.event_credentials.is_empty());
+            app.select(results.items.last().unwrap().clone(), &mut cancel)
+                .await
+                .unwrap();
+            assert_eq!(app.page, Page::Tournament("cup".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_test_keeps_existing_tournament_session_and_key() {
+        let mut app = App::with_settings(Journal::default(), None, Settings::default()).unwrap();
+        let (tx, mut cancel) = watch::channel(false);
+        let grant = Connection {
+            url: "ws://127.0.0.1:1/controller".into(),
+            credential: Zeroizing::new("original".into()),
+            role: "tournament",
+            team_id: "test".into(),
+            team_name: "Test".into(),
+        };
+        app.active = Some(ActiveBot {
+            process: None,
+            manifest: Some("unchanged.toml".into()),
+            connection: grant,
+            target: Target::Tournament("cup".into()),
+            structured: false,
+            focus_watch: false,
+            launch_deadline: None,
+        });
+        app.perform(Action::Restart, &[], &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(app.page, Page::Test(TestTarget::Restart, TestView::Offer));
+        tx.send(true).unwrap();
+        let check = app.cached_view().await.items.remove(0);
+        let error = app.select(check, &mut cancel).await.unwrap_err();
+        assert_eq!(error.to_string(), "Test cancelled");
+        assert_eq!(
+            app.active.unwrap().connection.credential.as_str(),
+            "original"
+        );
+        assert!(
+            app.validation
+                .lines
+                .lines()
+                .iter()
+                .any(|line| line.contains("cancelled"))
+        );
+    }
+
+    #[tokio::test]
     async fn exercises_follow_general_practice_options() {
         let mut settings = Settings::default();
         settings.current_mut().server = "http://127.0.0.1:1".into();
@@ -1618,6 +1834,23 @@ mod menu_tests {
                 panic!()
             };
             assert_eq!(field.setup(), json!({"presetId":exercise.id}));
+            let switch = setup
+                .items
+                .iter()
+                .find(|i| i.action == Action::ToggleOpponent);
+            assert_eq!(switch.is_some(), exercise.opponent == "cpu");
+            if let Some(item) = switch {
+                let (_tx, mut cancel) = watch::channel(false);
+                app.select(item.clone(), &mut cancel).await.unwrap();
+                assert!(app.advanced_practice);
+                assert!(
+                    app.cached_view()
+                        .await
+                        .details
+                        .iter()
+                        .any(|s| s.contains("vs CPU - Advanced"))
+                );
+            }
         }
     }
 
@@ -1722,7 +1955,7 @@ mod menu_tests {
         app.signed_in = true;
         let (_tx, mut cancel) = watch::channel(false);
         app.select(
-            Item::new("Play against CPU", Action::QuickPlay),
+            Item::new("Play against CPU", Action::QuickPlay(ControllerType::Cpu)),
             &mut cancel,
         )
         .await
@@ -1730,7 +1963,7 @@ mod menu_tests {
         assert_eq!(app.page, Page::Bots);
         assert!(matches!(
             app.after_selection.as_ref().unwrap().action,
-            Action::QuickPlay
+            Action::QuickPlay(ControllerType::Cpu)
         ));
         app.select(Item::open(Page::Main), &mut cancel)
             .await

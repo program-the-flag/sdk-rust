@@ -1,3 +1,5 @@
+// Edit inputs and optional setup here. The SDK runner handles lobby phases and reconnects.
+// From the SDK checkout, run cargo run --locked --bin ptf -- bot test after edits.
 use program_the_flag_sdk::{
     protocol::{
         ConfigureTeamPayload, MatchConfig, StateSnapshot, SymmetryAxis, UnitInput, UnitSetup,
