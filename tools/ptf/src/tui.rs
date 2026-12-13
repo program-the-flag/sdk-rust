@@ -497,7 +497,7 @@ impl Ui {
                 self.view
                     .details
                     .iter()
-                    .map(|text| Line::from(clean(text)))
+                    .map(|text| detail_line(&self.view.page, text))
                     .collect::<Vec<_>>(),
             )),
             details,
@@ -615,6 +615,23 @@ impl Ui {
     }
 }
 
+fn detail_line(page: &Page, text: &str) -> Line<'static> {
+    if *page == Page::Local
+        && let Some(prefix) = text.strip_suffix(" · UNCLAIMED")
+    {
+        return Line::from(vec![
+            format!("{} · ", clean(prefix)).into(),
+            ratatui::text::Span::styled(
+                "UNCLAIMED",
+                Style::new()
+                    .fg(Color::Rgb(255, 209, 102))
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+    }
+    Line::from(clean(text))
+}
+
 fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control())
@@ -644,6 +661,17 @@ pub(super) fn open_url(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unclaimed_local_slots_highlight_the_status() {
+        let open = detail_line(&Page::Local, "Team 123456 · UNCLAIMED");
+        assert_eq!(open.to_string(), "Team 123456 · UNCLAIMED");
+        assert_eq!(open.spans[0].style.fg, None);
+        assert_eq!(open.spans[1].style.fg, Some(Color::Rgb(255, 209, 102)));
+        let ready = detail_line(&Page::Local, "Falcons (123456) · Ready");
+        assert_eq!(ready.spans[0].style.fg, None);
+    }
+
     #[test]
     fn tournament_refresh_retains_typing_and_selection_when_scores_change() {
         let fixture = Item {

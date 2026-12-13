@@ -15,6 +15,8 @@ pub const DEFAULT_UPDATE_RATE_HZ: u16 = 20;
 pub const DEFAULT_MAX_INPUT_RATE_HZ: u16 = 30;
 /// Default seconds a tagged unit must wait before it can be freed.
 pub const DEFAULT_JAIL_LOCK_SECONDS: u16 = 5;
+/// Fraction of top speed a flag carrier keeps by default.
+pub const DEFAULT_FLAG_SPEED_MULTIPLIER: f32 = 0.99;
 /// Highest configurable input batch limit per controller per second.
 pub const MAX_CONFIGURED_INPUT_RATE_HZ: u16 = 60;
 /// Minimum configurable simulation or broadcast rate in hertz.
@@ -508,7 +510,7 @@ impl Default for PracticeUnitStats {
             rearward_acceleration: 16.0,
             lateral_acceleration: 14.0,
             angular_acceleration: 8.0,
-            flag_speed_multiplier: 0.75,
+            flag_speed_multiplier: DEFAULT_FLAG_SPEED_MULTIPLIER,
         }
     }
 }

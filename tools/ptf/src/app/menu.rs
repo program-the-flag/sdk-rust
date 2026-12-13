@@ -161,26 +161,34 @@ impl App {
                         details.push(error.clone());
                     }
                     for team in &state.teams {
-                        let status = if team.cpu {
-                            "CPU"
-                        } else if team.ready {
-                            "Ready"
-                        } else if team.connected {
-                            "Connected"
+                        let unclaimed = state.phase == "lobby" && !team.cpu && !team.connected;
+                        let label = if unclaimed {
+                            let slot = format!("Team {}", team.id);
+                            details.push(format!("{slot} · UNCLAIMED"));
+                            slot
                         } else {
-                            "Open"
+                            let status = if team.cpu {
+                                "CPU"
+                            } else if !team.connected {
+                                "Disconnected"
+                            } else if team.ready {
+                                "Ready"
+                            } else {
+                                "Connected"
+                            };
+                            details.push(format!("{} ({}) · {status}", team.name, team.id));
+                            team.name.clone()
                         };
-                        details.push(format!("{} ({}) · {status}", team.name, team.id));
                         if team.cpu {
                             continue;
                         }
                         if local.running(&team.id) {
                             items.push(Item::new(
-                                format!("Restart {}", team.name),
+                                format!("Restart {label}"),
                                 Action::LocalLaunch(team.id.clone()),
                             ));
                             items.push(Item::new(
-                                format!("Stop {}", team.name),
+                                format!("Stop {label}"),
                                 Action::LocalStop(team.id.clone()),
                             ));
                         } else if !team.connected {
@@ -191,7 +199,7 @@ impl App {
                                 .or_else(|| self.manifest().ok());
                             items.push(
                                 Item::new(
-                                    format!("Assign bot to {}", team.name),
+                                    format!("Assign bot to {label}"),
                                     Action::LocalLaunch(team.id.clone()),
                                 )
                                 .fields([field(
