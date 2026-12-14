@@ -1,14 +1,15 @@
 //! Standard controller runner for a local bot selected in the Program the Flag CLI.
 use crate::{
-    Client, Error,
+    Client, Error, Event,
     player::LobbySetup,
     protocol::{
-        ConfigureTeamPayload, MatchConfig, MatchPhase, ServerMessage, StateSnapshot, UnitInput,
+        ConfigureTeamPayload, GameEventKind, MatchConfig, MatchPhase, ServerMessage, StateSnapshot,
+        UnitInput,
     },
 };
 use std::{env, error::Error as StdError, time::Duration};
 
-/// Team assigned to the controller.
+/// Team and simulation clock for this callback.
 pub struct Context {
     /// Resolved configuration for this fixture, including mirrored terrain.
     pub config: Option<MatchConfig>,
@@ -16,10 +17,35 @@ pub struct Context {
     pub team_id: String,
     /// Requested display name.
     pub team_name: String,
+    /// Server tick of this snapshot or reset event. Zero in the lobby.
+    pub tick: u64,
+}
+
+impl Context {
+    /// Simulation seconds since match start. Pauses freeze time, score breaks count,
+    /// and a round reset keeps the clock running. Returns zero before configuration.
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.config.as_ref().map_or(0.0, |config| {
+            self.tick as f64 / f64::from(config.tick_rate_hz)
+        })
+    }
+}
+
+/// Why the strategy is being asked to clear persistent state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetReason {
+    /// A match returned to the lobby or the next fixture began.
+    Match,
+    /// The field reset within the current match, with or without a score.
+    Round,
 }
 
 /// Player-defined lobby setup and movement.
 pub trait Strategy {
+    /// Clear match or round memory. Match resets precede the next setup. Round resets
+    /// arrive on the server event, which may follow the snapshot at the same tick.
+    fn on_reset(&mut self, _reason: ResetReason, _context: &Context) {}
+
     /// Configure the team in the lobby.
     fn setup(&mut self, _state: &StateSnapshot, context: &Context) -> ConfigureTeamPayload {
         ConfigureTeamPayload {
@@ -28,8 +54,45 @@ pub trait Strategy {
         }
     }
 
-    /// Return inputs for this snapshot.
+    /// Return inputs during running play only. Snapshots can skip simulation ticks.
     fn inputs(&mut self, state: &StateSnapshot, context: &Context) -> Vec<UnitInput>;
+}
+
+/// Keep match identity across connections. A host reset event can arrive on
+/// either side of the lobby snapshot, so only the snapshot starts a new match.
+#[derive(Default)]
+struct Lifecycle {
+    last_play_tick: Option<u64>,
+    first_snapshot: bool,
+    last_round_id: u64,
+}
+
+impl Lifecycle {
+    fn observe(&mut self, event: &Event, context: &mut Context, strategy: &mut impl Strategy) {
+        match &event.message {
+            ServerMessage::StateSnapshot(state) => {
+                let lobby = state.phase == MatchPhase::Lobby;
+                let reset = self.last_play_tick.is_some_and(|previous| {
+                    lobby || (self.first_snapshot && event.tick < previous)
+                });
+                self.first_snapshot = false;
+                self.last_play_tick = (!lobby).then_some(event.tick);
+                context.tick = if lobby { 0 } else { event.tick };
+                if reset {
+                    self.last_round_id = 0;
+                    strategy.on_reset(ResetReason::Match, context);
+                }
+            }
+            ServerMessage::GameEvent(game)
+                if game.kind == GameEventKind::RoundReset && game.event_id > self.last_round_id =>
+            {
+                self.last_round_id = game.event_id;
+                context.tick = event.tick;
+                strategy.on_reset(ResetReason::Round, context);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn status(event: &str) {
@@ -90,10 +153,12 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
         .ok()
         .filter(|name| !name.trim().is_empty());
     let mut context = Context {
+        tick: 0,
         config: None,
         team_id: client.team_id().into(),
         team_name: requested_name.clone().unwrap_or_default(),
     };
+    let mut lifecycle = Lifecycle::default();
     let mut reconnects = Reconnects {
         tournament,
         attempts: 0,
@@ -128,6 +193,7 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
         };
         context.team_id = session.team_id().into();
         context.config = None;
+        lifecycle.first_snapshot = true;
         status("connected");
         let mut lobby = LobbySetup::default();
         let mut interval = 1;
@@ -142,6 +208,7 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                 Ok(None) | Err(Error::Transport(_)) => break,
                 Err(error) => return Err(error.into()),
             };
+            lifecycle.observe(&event, &mut context, strategy);
             let was_ready = lobby.is_ready();
             lobby
                 .apply(&mut session, &event, &mut |state| {
@@ -224,6 +291,142 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Probe {
+        resets: Vec<(ResetReason, u64, f64)>,
+    }
+
+    impl Strategy for Probe {
+        fn on_reset(&mut self, reason: ResetReason, context: &Context) {
+            self.resets
+                .push((reason, context.tick, context.elapsed_seconds()));
+        }
+
+        fn inputs(&mut self, _: &StateSnapshot, context: &Context) -> Vec<UnitInput> {
+            vec![UnitInput {
+                unit_id: format!("{}-runner", context.team_id),
+                forward: if context.elapsed_seconds() < 3.0 {
+                    0.0
+                } else {
+                    1.0
+                },
+                lateral: 0.0,
+                turn: 0.0,
+            }]
+        }
+    }
+
+    fn context(team: &str, hz: u16) -> Context {
+        Context {
+            team_id: team.into(),
+            team_name: team.into(),
+            config: Some(
+                serde_json::from_value(json!({
+                    "seed":1, "tickRateHz":hz, "updateRateHz":10, "field":{"width":100,"height":60},
+                    "flagsPerTeam":1, "teams":[], "roster":[]
+                }))
+                .unwrap(),
+            ),
+            tick: 0,
+        }
+    }
+
+    fn snapshot(phase: MatchPhase, tick: u64) -> Event {
+        Event {
+            tick,
+            message: ServerMessage::StateSnapshot(StateSnapshot {
+                phase,
+                scores: vec![],
+                teams: vec![],
+                units: vec![],
+                flags: vec![],
+            }),
+        }
+    }
+
+    fn game(kind: &str, id: u64, tick: u64) -> Event {
+        Event {
+            tick,
+            message: ServerMessage::GameEvent(
+                serde_json::from_value(json!({
+                    "eventId":id, "kind":kind, "message":kind
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    #[test]
+    fn opening_repeats_once_per_match_in_either_reset_order() {
+        use MatchPhase::*;
+        for (team, hz) in [("red", 20), ("blue", 59)] {
+            let mut context = context(team, hz);
+            let mut lifecycle = Lifecycle::default();
+            let mut probe = Probe::default();
+            let lobby = snapshot(Lobby, 0);
+            lifecycle.observe(&lobby, &mut context, &mut probe);
+            lifecycle.observe(&lobby, &mut context, &mut probe);
+            assert!(probe.resets.is_empty());
+            let start = 3 * u64::from(hz);
+            for attempt in 0..3 {
+                for (tick, forward) in [(1, 0.0), (start - 1, 0.0), (start, 1.0)] {
+                    let frame = snapshot(Running, tick);
+                    lifecycle.observe(&frame, &mut context, &mut probe);
+                    let ServerMessage::StateSnapshot(state) = frame.message else {
+                        unreachable!()
+                    };
+                    assert_eq!(probe.inputs(&state, &context)[0].forward, forward);
+                }
+                let reset = game("match_reset", attempt + 1, 0);
+                if attempt == 0 {
+                    lifecycle.observe(&reset, &mut context, &mut probe);
+                }
+                lifecycle.observe(&lobby, &mut context, &mut probe);
+                if attempt == 1 {
+                    lifecycle.observe(&reset, &mut context, &mut probe);
+                }
+                assert_eq!(
+                    probe.resets,
+                    vec![(ResetReason::Match, 0, 0.0); attempt as usize + 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_clock_follows_event_ticks_and_reconnects_preserve_match_state() {
+        use MatchPhase::*;
+        let mut context = context("blue", 20);
+        let mut probe = Probe::default();
+        let mut lifecycle = Lifecycle::default();
+        for event in [
+            snapshot(Running, 42),
+            snapshot(Paused, 42),
+            snapshot(Running, 42),
+            game("scored", 1, 50),
+            snapshot(Running, 122),
+            game("round_reset", 2, 120),
+            game("round_reset", 2, 120),
+        ] {
+            lifecycle.observe(&event, &mut context, &mut probe);
+        }
+        assert_eq!(probe.resets, [(ResetReason::Round, 120, 6.0)]);
+        for event in [
+            snapshot(Running, 122),
+            snapshot(Paused, 150),
+            snapshot(Running, 5),
+            snapshot(Lobby, 0),
+        ] {
+            lifecycle.first_snapshot = true;
+            lifecycle.observe(&event, &mut context, &mut probe);
+        }
+        assert_eq!(
+            probe.resets[1..],
+            [(ResetReason::Match, 5, 0.25), (ResetReason::Match, 0, 0.0)]
+        );
+    }
 
     #[test]
     fn tournament_retries_are_bounded_per_fixture() {

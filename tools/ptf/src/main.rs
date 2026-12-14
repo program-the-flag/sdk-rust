@@ -72,8 +72,6 @@ struct Options {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(hide = true)]
-    PracticeExampleController,
     /// Configure and play a browser-hosted match with local bot projects.
     Local(local::Options),
     /// Register or resume your team and launch its controller.
@@ -142,33 +140,6 @@ enum BotCommand {
     },
 }
 
-struct PracticeExample;
-
-impl program_the_flag_sdk::runner::Strategy for PracticeExample {
-    fn inputs(
-        &mut self,
-        state: &program_the_flag_sdk::protocol::StateSnapshot,
-        context: &program_the_flag_sdk::runner::Context,
-    ) -> Vec<program_the_flag_sdk::protocol::UnitInput> {
-        let Some(unit) = state
-            .units
-            .iter()
-            .find(|unit| unit.team_id == context.team_id)
-        else {
-            return vec![];
-        };
-        if unit.jailed {
-            return vec![];
-        }
-        vec![program_the_flag_sdk::protocol::UnitInput {
-            unit_id: unit.id.clone(),
-            forward: 0.5,
-            lateral: 0.0,
-            turn: 0.75,
-        }]
-    }
-}
-
 #[tokio::main]
 async fn main() {
     if let Err(error) = run(Options::parse()).await {
@@ -230,11 +201,6 @@ async fn run(options: Options) -> Result<()> {
             Ok(())
         };
         tokio::select! { result = work => return result, _ = interrupt()? => return Ok(()) }
-    }
-    if matches!(options.command, Some(Command::PracticeExampleController)) {
-        return program_the_flag_sdk::runner::run(PracticeExample)
-            .await
-            .map_err(|e| err(e.to_string()));
     }
     if let Some(Command::PracticeSummary { arena, end }) = &options.command {
         let (api, _, _) = enter::account().await?;

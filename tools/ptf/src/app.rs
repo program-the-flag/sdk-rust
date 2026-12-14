@@ -177,7 +177,7 @@ pub const TAB_LABELS: [&str; 7] = [
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Open(Page),
-    LaunchPractice(PracticeField, bool),
+    LaunchPractice(PracticeField),
     Local,
     LocalExercise(&'static crate::Exercise),
     LocalLaunch(String),
@@ -185,7 +185,6 @@ pub enum Action {
     LocalWatch,
     LocalEnd,
     FindLobby,
-    Handover(Value),
     AddProfile,
     Switch(String),
     Login(bool),
@@ -393,7 +392,7 @@ struct Host {
 
 struct ActiveBot {
     process: Option<Process>,
-    manifest: Option<std::path::PathBuf>,
+    manifest: std::path::PathBuf,
     connection: Connection,
     target: Target,
     structured: bool,
@@ -571,10 +570,9 @@ impl App {
             self.prompt = Some(self.login_item());
         } else if matches!(
             item.action,
-            Action::LaunchPractice(_, false)
+            Action::LaunchPractice(_)
                 | Action::LocalExercise(_)
                 | Action::QuickPlay(_)
-                | Action::Handover(_)
                 | Action::Follow(..)
                 | Action::Join(_)
                 | Action::ConnectClaim { .. }
@@ -640,29 +638,15 @@ impl App {
     async fn prepared(
         &self,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(Bot, Option<std::path::PathBuf>)> {
+    ) -> Result<(Bot, std::path::PathBuf)> {
         self.ensure_bot_stopped()?;
-        self.build_selected(cancel).await
-    }
-
-    fn is_example_arena(&self, id: &str) -> bool {
-        self.active.as_ref().is_some_and(|bot| {
-            bot.manifest.is_none()
-                && matches!(&bot.target, Target::Practice(current) if id == current)
-        })
-    }
-
-    async fn build_selected(
-        &self,
-        cancel: &mut watch::Receiver<bool>,
-    ) -> Result<(Bot, Option<std::path::PathBuf>)> {
         let path = self.manifest()?.to_owned();
         let bot = Bot::load(&path)?;
         bot.prepare(&self.journal, cancel).await?;
         if *cancel.borrow() {
             return Err(err("Launch cancelled"));
         }
-        Ok((bot, Some(path)))
+        Ok((bot, path))
     }
 
     fn connection(
@@ -698,7 +682,7 @@ impl App {
     fn launch(
         &mut self,
         bot: Bot,
-        manifest: Option<std::path::PathBuf>,
+        manifest: std::path::PathBuf,
         connection: Connection,
         target: Target,
         rollback: bool,
@@ -1073,13 +1057,8 @@ impl App {
             Action::Practice => {
                 self.page = Page::PracticeSetup(PracticeField::Scripted);
             }
-            Action::LaunchPractice(field, example) => {
-                let (bot, manifest) = if example {
-                    self.ensure_bot_stopped()?;
-                    (Bot::practice_example()?, None)
-                } else {
-                    self.prepared(cancel).await?
-                };
+            Action::LaunchPractice(field) => {
+                let (bot, manifest) = self.prepared(cancel).await?;
                 let grant = field
                     .preset()
                     .and_then(|(id, _, _)| self.event_grants.get(id));
@@ -1112,19 +1091,9 @@ impl App {
                     .map(|p| format!("{}{p}", self.api.origin()));
                 self.page = Page::Practice;
             }
-            Action::Handover(ref arena) | Action::RecoverPractice(ref arena) => {
-                let handover = matches!(action, Action::Handover(_));
+            Action::RecoverPractice(ref arena) => {
                 let team_name = name();
-                if !handover {
-                    self.ensure_bot_stopped()?;
-                }
-                let (bot, manifest) = self.build_selected(cancel).await?;
-                if handover {
-                    if !self.is_example_arena(string(arena, "arenaId")?) {
-                        return Err(err("This arena is no longer running your practice example"));
-                    }
-                    self.stop().await;
-                }
+                let (bot, manifest) = self.prepared(cancel).await?;
                 let id = string(arena, "arenaId")?.to_owned();
                 let grant = self.api.rotate_practice_credential(&id).await?;
                 let connection = self.connection(arena, &grant, "practice", team_name)?;
@@ -1441,24 +1410,18 @@ impl App {
                 .clone(),
             _ => {
                 self.ensure_bot_stopped()?;
-                Some(self.manifest()?.to_owned())
+                self.manifest()?.to_owned()
             }
         };
         let bot = if test {
             self.page = Page::Test(target.clone(), TestView::Results);
-            let path = manifest
-                .as_deref()
-                .ok_or_else(|| err("Select your own bot to test"))?;
-            let bot = self.validation.run(path, cancel).await?;
+            let bot = self.validation.run(&manifest, cancel).await?;
             if target == TestTarget::Standalone {
                 return Ok("Bot validation passed".into());
             }
             bot
         } else {
-            let bot = match &manifest {
-                Some(path) => Bot::load(path)?,
-                None => Bot::practice_example()?,
-            };
+            let bot = Bot::load(&manifest)?;
             bot.prepare(&self.journal, cancel).await?;
             bot
         };
@@ -1772,7 +1735,7 @@ mod menu_tests {
         };
         app.active = Some(ActiveBot {
             process: None,
-            manifest: Some("unchanged.toml".into()),
+            manifest: "unchanged.toml".into(),
             connection: grant,
             target: Target::Tournament("cup".into()),
             structured: false,
@@ -1830,7 +1793,7 @@ mod menu_tests {
             let Action::LocalExercise(exercise) = setup.items[0].action else {
                 panic!()
             };
-            let Action::LaunchPractice(ref field, false) = setup.items[1].action else {
+            let Action::LaunchPractice(ref field) = setup.items[1].action else {
                 panic!()
             };
             assert_eq!(field.setup(), json!({"presetId":exercise.id}));
@@ -1877,17 +1840,14 @@ mod menu_tests {
         };
         assert_eq!(field.setup(), json!({"mapId":"red_gulch"}));
         app.select(
-            Item::new(
-                "Select controller",
-                Action::LaunchPractice(field.clone(), false),
-            ),
+            Item::new("Select controller", Action::LaunchPractice(field.clone())),
             &mut cancel,
         )
         .await
         .unwrap();
         assert_eq!(app.page, Page::Bots);
         assert!(
-            matches!(app.after_selection.unwrap().action, Action::LaunchPractice(saved, false) if saved == field)
+            matches!(app.after_selection.unwrap().action, Action::LaunchPractice(saved) if saved == field)
         );
     }
 
@@ -1988,7 +1948,6 @@ mod menu_tests {
             [
                 "Login",
                 "Play against CPU",
-                "Run practice example",
                 "My bots",
                 "Run my bot in Practice",
                 "Local Practice",
@@ -1997,8 +1956,7 @@ mod menu_tests {
         );
         for item in [
             view.items[1].clone(),
-            view.items[2].clone(),
-            view.items[4].clone(),
+            view.items[3].clone(),
             Item::open(Page::Matches),
             Item::open(Page::Tournaments),
         ] {
@@ -2011,7 +1969,7 @@ mod menu_tests {
             app.cancel_form();
             assert!(app.pending.is_none());
         }
-        app.select(view.items[3].clone(), &mut cancel)
+        app.select(view.items[2].clone(), &mut cancel)
             .await
             .unwrap();
         assert_eq!(app.page, Page::Bots);
@@ -2023,7 +1981,6 @@ mod menu_tests {
             labels(&app.view().await),
             [
                 "Play against CPU",
-                "Run practice example",
                 "My bots",
                 "Run my bot in Practice",
                 "Local Practice",

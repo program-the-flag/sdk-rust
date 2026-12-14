@@ -5,12 +5,17 @@ use program_the_flag_sdk::{
         ConfigureTeamPayload, MatchConfig, StateSnapshot, SymmetryAxis, UnitInput, UnitSetup,
         UnitState, Vec2,
     },
-    runner::{Context, Strategy},
+    runner::{Context, ResetReason, Strategy},
 };
 
 pub struct Bot;
 
 impl Strategy for Bot {
+    // Optional. On ResetReason::Match, clear match memory before the next setup.
+    // ResetReason::Round means the field reset without setup or a clock restart.
+    fn on_reset(&mut self, _reason: ResetReason, _context: &Context) {}
+
+    // Lobby only. The first setup has no preceding reset.
     // Use the assigned team ID to find our runners. The setup may also supply a custom team name.
     // The SDK sends this formation in the lobby and signals ready after acknowledgement.
     fn setup(&mut self, state: &StateSnapshot, context: &Context) -> ConfigureTeamPayload {
@@ -54,7 +59,11 @@ impl Strategy for Bot {
         setup
     }
 
+    // Running only. Pausing stops inputs and the clock. Resuming continues both.
+    // context.tick can skip. To wait three seconds, send zero controls while context.elapsed_seconds() < 3.0.
     fn inputs(&mut self, state: &StateSnapshot, context: &Context) -> Vec<UnitInput> {
+        // Return one command per free unit on every call, even while waiting.
+        // Set all three axes to zero for neutral units. An empty vector skips the entire send.
         let Some(config) = &context.config else {
             return vec![];
         };

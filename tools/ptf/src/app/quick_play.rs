@@ -157,7 +157,7 @@ impl App {
         arena: &Value,
         id: &str,
         bot: Bot,
-        manifest: Option<std::path::PathBuf>,
+        manifest: std::path::PathBuf,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let grant = &arena["playerTeam"];

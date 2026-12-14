@@ -1,5 +1,7 @@
 # Running a bot with the Program the Flag CLI
 
+In an SDK checkout, use the [game reference](GAME.md) to choose between strategy callbacks and client commands. The [player guide](PLAYER_GUIDE.md) covers launching, testing and reconnecting.
+
 SDK checkouts include a starter bot in `bot/`. Open the TUI with `npm run play` (Node), `./gradlew play` (Java), or `cargo run --bin ptf` (Rust). The launcher selects that checkout's controller. Use the following manifest format for custom projects.
 
 Run `ptf bot init --sdk node|java|rust PATH` to start a controller project.
@@ -41,15 +43,59 @@ or committing them in your project.
 
 The SDK runners handle the WebSocket, lobby setup, readiness acknowledgement,
 input pacing, and reconnecting across tournament fixtures. Supply an
-`inputs` callback and optionally a `setup` callback that returns the team
-configuration. In Node use `runBot`, in Java use `BotRunner.run`, and in
+`inputs` callback. Team setup and reset handling are optional.
+In Node use `runBot`, in Java use `BotRunner.run`, and in
 Rust implement `runner::Strategy` and call `runner::run`.
 
-Return a command with all three axes zero to release a unit's controls.
-Each accepted batch clears prior controls for all omitted units. In hosted
-matches and tournaments the SDK automatically removes verified neutral rows.
-An all-neutral decision still sends one batch. Returning an empty list from
-the strategy skips that decision entirely. Practice keeps explicit rows.
+## Controller lifecycle
+
+| What happens | What the runner calls |
+| --- | --- |
+| First lobby | `setup(state, context)` to choose a formation and team name |
+| Running | `inputs(state, context)` on eligible snapshots, including during score breaks |
+| Pause and resume | No inputs while paused. Decisions resume with the same match clock. |
+| Field resets during play | The round hook when the `round_reset` event arrives. No lobby setup. |
+| Host resets after play or a new fixture opens | The match hook before the new lobby's `setup`, even if the reset event arrives late |
+
+| SDK | Reset hook | Match / round reasons | Simulation time |
+| --- | --- | --- | --- |
+| Node.js | `onReset(reason, context)` | `"match"` / `"round"` | `context.tick`, `context.elapsedSeconds` |
+| Java | `onReset(reason, context)` | `BotRunner.ResetReason.MATCH` / `ROUND` | `context.tick()`, `context.elapsedSeconds()` |
+| Rust | `on_reset(&mut self, reason, context)` | `runner::ResetReason::Match` / `Round` | `context.tick`, `context.elapsed_seconds()` |
+
+Time in seconds is the server tick divided by the fixture's tick rate. It starts at zero in the lobby, freezes on pause and advances through score breaks. A round reset keeps the match clock. Use the context on each call because the runner can skip ticks. The reset hook receives the event tick for a round. The snapshot for that tick can arrive first. Scoring without a field reset leaves the hook untouched.
+
+For [formation changes after a capture](GAME.md#can-i-change-team-positions-after-a-flag-is-captured), subscribe to score breaks on a lower-level client. The placement window closes before the round hook runs.
+
+The runner keeps the strategy instance across reconnects. A reconnect to ongoing play keeps your memory. If the first snapshot on reconnection has a lower tick than the last match and the lobby was missed, the match hook receives that snapshot's time before play continues.
+
+For a timed opening, check elapsed time for every free runner before choosing the usual sprint or return command. Send neutral controls for the first three simulation seconds. A match reset repeats the wait automatically. The clock continues through a round reset.
+
+For example, a Node strategy can also clear a saved target at the start of each new match while keeping it across rounds.
+
+```js
+let targetId;
+
+export function onReset(reason) {
+  if (reason === "match") targetId = undefined;
+}
+```
+
+On every `inputs` call, return one command for each free unit on your team,
+even while waiting. Set `forward`, `lateral` and `turn` to zero for neutral
+units. The runner handles input pacing. Several simulation ticks can pass
+between calls.
+
+| What your strategy returns | What the runner sends |
+| --- | --- |
+| Commands with all three axes zero | One batch that releases the previous controls |
+| An empty list or vector | No batch. Previous controls can remain active until they expire. |
+
+Each accepted batch clears prior controls for omitted units. In hosted matches
+and tournaments, the SDK can omit verified neutral rows, so an all-neutral
+decision can reach the server as `inputs: []`. Practice keeps explicit rows.
+
+## Runner status
 
 With `runner_status = true` in the manifest, a runner reports status by
 writing one line at a time to stdout. For example:

@@ -70,10 +70,6 @@ impl App {
         if self.manifest().is_ok() {
             items.push(practice);
         }
-        items.push(Item::new(
-            "Run practice example",
-            Action::LaunchPractice(PracticeField::Scripted, true),
-        ));
         items.push(Item::new("My bots", Action::Open(Page::Bots)));
         if self.manifest().is_err() {
             items.push(Item::new("Run my bot in Practice", Action::Practice));
@@ -334,7 +330,7 @@ impl App {
                 items.push(Item::new("Start locally", Action::LocalExercise(item)));
                 items.push(Item::new(
                     "Start online",
-                    Action::LaunchPractice(PracticeField::Exercise(item), false),
+                    Action::LaunchPractice(PracticeField::Exercise(item)),
                 ));
                 if item.opponent == "cpu" {
                     items.push(self.opponent_item());
@@ -369,13 +365,9 @@ impl App {
                         } else {
                             "Select my bot and start"
                         },
-                        Action::LaunchPractice(field.clone(), false),
+                        Action::LaunchPractice(field.clone()),
                     ),
                 );
-                items.push(Item::new(
-                    "Start with example bot",
-                    Action::LaunchPractice(field.clone(), true),
-                ));
                 if field.competitive() {
                     items.push(self.opponent_item());
                 }
@@ -402,32 +394,8 @@ impl App {
                     );
                     if let Some(bot) = active {
                         items.insert(0, watch);
-                        if self.is_example_arena(&id) {
-                            details.push("Practice example bot".into());
-                            if let Some(label) = self.selected_bot_label() {
-                                details.push(label);
-                                if self.starter.is_some() {
-                                    let turn = if self
-                                        .starter
-                                        .as_ref()
-                                        .and_then(|path| path.extension())
-                                        .is_some_and(|ext| ext == "java")
-                                    {
-                                        "0.75f"
-                                    } else {
-                                        "0.75"
-                                    };
-                                    details.push(format!("Change the turn input from zero to {turn}, then choose Run my bot."));
-                                }
-                            }
-                            items.push(Item::new("Run my bot", Action::Handover(arena.clone())));
-                        } else {
-                            details.push(format!(
-                                "Your bot  {}",
-                                bot.manifest.as_ref().expect("selected bot").display()
-                            ));
-                            items.push(Item::new("Rebuild and restart my bot", Action::Restart));
-                        }
+                        details.push(format!("Your bot  {}", bot.manifest.display()));
+                        items.push(Item::new("Rebuild and restart my bot", Action::Restart));
                     } else {
                         items.push(watch);
                     }

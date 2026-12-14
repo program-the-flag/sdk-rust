@@ -1741,7 +1741,6 @@ dependencies = [
  "program-the-flag-protocol",
  "reqwest",
  "rmp-serde",
- "rpassword",
  "serde",
  "serde_json",
  "thiserror",

@@ -9,10 +9,6 @@ default-run = "ptf-bot"
 name = "ptf-bot"
 path = "main.rs"
 
-[[bin]]
-name = "ptf-build-your-bot"
-path = "build-your-bot.rs"
-
 [dependencies]
 program-the-flag-sdk = { path = "../sdk/rust" }
 tokio.workspace = true

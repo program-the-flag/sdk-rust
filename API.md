@@ -113,6 +113,30 @@ All method names below belong to `PlayerClient`. JSON keys use camelCase in both
 | `advance_stage` | As organizer, release the pending zero-based stage in a manually advanced event. Returns updated bracket detail. |
 | `delete_tournament` | As organizer, end and archive the tournament by ID. Success has an empty response body. |
 
+## Strategy runner
+
+Pass a `runner::Strategy` to `runner::run`. Each callback receives `&runner::Context` with the assigned `team_id`, `team_name`, resolved `config` and server `tick`. If you construct a `Context` literal in a test, add `tick: 0` for the lobby or set the simulated tick for play. Existing strategies can omit `on_reset`.
+
+| Callback | When it runs |
+|---|---|
+| `setup(state, context)` | In the lobby, including the first connection. The runner sends your formation and signals readiness. |
+| `inputs(state, context)` | During running play only. Pausing stops calls. Resuming continues at the same simulation time. |
+| `on_reset(ResetReason::Match, context)` | Once before setup when play returns to the lobby, including the next tournament fixture. If a reconnect misses the lobby, a lower first snapshot tick also signals a new match. |
+| `on_reset(ResetReason::Round, context)` | On a `round_reset` event after a field reset, including an all-jailed reset without scoring. An ordinary point alone does not trigger it. No lobby setup follows. |
+
+`context.elapsed_seconds()` divides the callback's server tick by the configured tick rate. It starts at zero in the lobby, freezes while paused and advances through score breaks. A round reset keeps match time. Callbacks may skip ticks. The round event can arrive after the corresponding snapshot, so the hook reports the event tick. Use a threshold such as `>= 3.0` to begin an attack.
+
+For a three-second opening, insert this at the start of the starter’s `.map(|unit| {` closure in `inputs`. The early return applies to one free runner at a time. Once the wait ends, the existing sprint and return logic runs. Only a new match repeats the wait.
+
+```rust
+if context.elapsed_seconds() < 3.0 {
+    return UnitInput {
+        unit_id: unit.id.clone(),
+        forward: 0.0, lateral: 0.0, turn: 0.0,
+    };
+}
+```
+
 ## Real-time controller
 
 Use `Client::controller(url, team_id, credential)` or `Client::practice(url, credential)` for direct connections. `with_client_name` sets the join label and `team_id` exposes the selected team. Await `connect()` or `connect_with(ConnectOptions)` for a welcomed `Session`. Options take a `HeaderMap` and a `score_breaks` flag.

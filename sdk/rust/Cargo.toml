@@ -19,6 +19,3 @@ thiserror = "=2.0.21"
 tokio.workspace = true
 tokio-tungstenite = { version = "=0.29.0", features = ["native-tls"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "native-tls-no-alpn"] }
-
-[dev-dependencies]
-rpassword = "=7.5.5"

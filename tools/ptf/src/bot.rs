@@ -74,35 +74,13 @@ impl Bot {
                 "Node · Let runBot handle connections and phases. Edit setup and inputs in your strategy."
             }
             "java" => "Java · Use BotRunner.run with a Strategy for setup and inputs.",
-            path if path.contains("ptf-bot") || path.contains("ptf-build-your-bot") => {
+            path if path.contains("ptf-bot") => {
                 "Rust · Implement Strategy and let runner::run manage the session."
             }
             _ => {
                 "Check the SDK bot contract for connection settings, readiness and tournament retries."
             }
         }
-    }
-
-    pub fn practice_example() -> Result<Self> {
-        let executable = std::env::current_exe()?;
-        let root = executable
-            .parent()
-            .ok_or_else(|| err("Missing CLI directory"))?
-            .to_owned();
-        Ok(Self {
-            name: "Practice example".into(),
-            base: root.clone(),
-            cwd: root,
-            build: None,
-            launch: vec![
-                executable
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| err("CLI path must be UTF-8"))?,
-                "practice-example-controller".into(),
-            ],
-            runner_status: true,
-        })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -124,24 +102,12 @@ impl Bot {
                 Some("controller.mjs") => {
                     (vec![npm, "run", "check:bot"], vec!["node", "bot/run.mjs"])
                 }
-                Some("controller-build-your-bot.mjs") => (
-                    vec![npm, "run", "check:bot", "--", "--build-your-bot"],
-                    vec!["node", "bot/run.mjs", "--build-your-bot"],
-                ),
                 Some("Controller.java") => (
                     vec![gradle, "--no-daemon", "prepareBot"],
                     vec!["java", "-cp", "build/ptf-bot/*", "Starter"],
                 ),
-                Some("controller-build-your-bot.java") => (
-                    vec![gradle, "--no-daemon", "prepareBuildYourBot"],
-                    vec!["java", "-cp", "build/ptf-build-your-bot/*", "Starter"],
-                ),
-                Some(file @ ("controller.rs" | "controller-build-your-bot.rs")) => {
-                    let binary = if file == "controller.rs" {
-                        "ptf-bot"
-                    } else {
-                        "ptf-build-your-bot"
-                    };
+                Some("controller.rs") => {
+                    let binary = "ptf-bot";
                     rust_executable =
                         format!("./target/debug/{binary}{}", std::env::consts::EXE_SUFFIX);
                     (
