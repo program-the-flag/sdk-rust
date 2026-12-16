@@ -350,6 +350,7 @@ mod tests {
         Event {
             tick,
             message: ServerMessage::StateSnapshot(StateSnapshot {
+                jailbreak_cooldown_ticks: Default::default(),
                 clock: None,
                 phase,
                 scores: vec![],

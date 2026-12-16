@@ -437,7 +437,7 @@ impl PlayerClient {
     /// tournament stage. The controller must signal readiness to start. Returns arenaId,
     /// hostWebsocketPath, controllerWebsocketPath and controllerCredential.
     /// For 1v1, a built-in field or a released stage, set `opponent` to `cpu_advanced`
-    /// for a stronger opponent. The default is `cpu`.
+    /// or `cpu_xtreme` for a stronger opponent. The default is `cpu`.
     pub async fn create_practice(&self, setup: &Value) -> Result<Value> {
         self.create_practice_with_grant(setup, None).await
     }
@@ -520,7 +520,7 @@ impl PlayerClient {
     /// As organizer, create an event with a title, four entries in `event.stages`, optional
     /// `event.manualAdvancement`, `event.format`, `event.standaloneGrandFinal`, `event.placementPreset` and access settings. Returns the tournament, including id, config and rounds.
     /// Stage settings accept only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`,
-    /// `jailLockSeconds` and `roster`. Use the stage's `map` for geometry.
+    /// `jailLockSeconds`, `jailbreakCooldownSeconds` and `roster`. Use the stage's `map` for geometry.
     pub async fn create_tournament(&self, setup: &Value) -> Result<Value> {
         self.request(Method::POST, "tournament".into(), Some(setup.clone()), &[])
             .await

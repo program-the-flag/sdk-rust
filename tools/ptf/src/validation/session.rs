@@ -113,6 +113,7 @@ impl Session {
         self.send(ServerMessage::GameEvent(GameEvent {
             kind,
             event_id: self.event_id,
+            rejailed_count: None,
             team_id: (kind == GameEventKind::Scored)
                 .then(|| self.field.state.teams[1 - self.field.side].team_id.clone()),
             unit_id: None,

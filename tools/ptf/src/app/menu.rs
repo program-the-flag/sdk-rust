@@ -83,11 +83,11 @@ impl App {
 
     fn opponent_item(&self) -> Item {
         Item::new(
-            if self.advanced_practice {
-                "Opponent · CPU - Advanced (switch to CPU)"
-            } else {
-                "Opponent · CPU (switch to CPU - Advanced)"
-            },
+            format!(
+                "Opponent · {} (switch to {})",
+                cpu_label(self.practice_opponent),
+                cpu_label(next_opponent(self.practice_opponent))
+            ),
             Action::ToggleOpponent,
         )
     }
@@ -251,11 +251,7 @@ impl App {
                             slot
                         } else {
                             let status = if team.cpu {
-                                if team.controller_type.as_deref() == Some("cpu_advanced") {
-                                    "CPU - Advanced"
-                                } else {
-                                    "CPU"
-                                }
+                                cpu_label(team.controller_type.unwrap_or(ControllerType::Cpu))
                             } else if !team.connected {
                                 "Disconnected"
                             } else if team.ready {
@@ -335,11 +331,9 @@ impl App {
                     "{} runner · {} · {} side",
                     item.runners,
                     if item.opponent == "none" {
-                        "Solo"
-                    } else if self.advanced_practice {
-                        "vs CPU - Advanced"
+                        "Solo".to_string()
                     } else {
-                        "vs CPU"
+                        format!("vs {}", cpu_label(self.practice_opponent))
                     },
                     item.side
                 ));
@@ -469,7 +463,7 @@ impl App {
                         field("Local match name", "My match"),
                         field("Visibility (public/private)", "public"),
                         secret("Private password"),
-                        field("Opponent (cpu/cpu_advanced/external)", "cpu"),
+                        field("Opponent (cpu/cpu_advanced/cpu_xtreme/external)", "cpu"),
                         field("Regulation minutes (1–118, 0 for untimed)", "5"),
                         field("Match config JSON path (optional)", ""),
                         field("Units per team (optional)", ""),
@@ -477,6 +471,10 @@ impl App {
                     items.push(Item::new(
                         "Play against CPU - Advanced",
                         Action::QuickPlay(ControllerType::CpuAdvanced),
+                    ));
+                    items.push(Item::new(
+                        "Play against xtreme-CPU",
+                        Action::QuickPlay(ControllerType::CpuXtreme),
                     ));
                 }
                 let selected = match &self.page {
@@ -520,11 +518,23 @@ impl App {
                 let mut count = 0;
                 for game in entries(&games).filter(|game| game["gameType"] == "match") {
                     let id = string(game, "gameId")?.to_owned();
-                    let opponent = match game["playerJoining"]["cpuOpponent"].as_str() {
-                        Some("cpu_advanced") => " · CPU - Advanced",
-                        Some("cpu") => " · CPU",
-                        _ => "",
-                    };
+                    let listing = &game["playerJoining"];
+                    let mut opponent =
+                        serde_json::from_value::<ControllerType>(listing["cpuOpponent"].clone())
+                            .ok()
+                            .filter(ControllerType::is_cpu)
+                            .map(|cpu| format!(" · {}", cpu_label(cpu)))
+                            .unwrap_or_default();
+                    if let (Some(size), Some(map)) =
+                        (listing["unitsPerTeam"].as_u64(), listing["mapId"].as_str())
+                    {
+                        let map = match map {
+                            "festgasse_xmas" => "Festgasse XL – XMAS",
+                            "grass_field_large" => "Grass Field Large",
+                            other => other,
+                        };
+                        opponent.push_str(&format!(" · {size}v{size} · {map}"));
+                    }
                     if let Page::Lobby(target) = &self.page {
                         if *target != id {
                             continue;

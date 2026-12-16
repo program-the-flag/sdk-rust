@@ -9,6 +9,7 @@ mod validation;
 
 use bot::{Bot, Connection, Journal, Sdk, env_required};
 use clap::{Parser, Subcommand};
+use program_the_flag_sdk::protocol::ControllerType;
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 use zeroize::Zeroizing;
 
@@ -33,12 +34,22 @@ static EXERCISES: std::sync::LazyLock<Vec<Exercise>> = std::sync::LazyLock::new(
         .expect("valid exercise catalog")
 });
 
-fn exercise(id: &str, advanced: bool) -> Result<&'static Exercise> {
+fn cpu_level(advanced: bool, xtreme: bool) -> ControllerType {
+    if xtreme {
+        ControllerType::CpuXtreme
+    } else if advanced {
+        ControllerType::CpuAdvanced
+    } else {
+        ControllerType::Cpu
+    }
+}
+
+fn exercise(id: &str, custom_opponent: bool) -> Result<&'static Exercise> {
     let item = EXERCISES
         .iter()
         .find(|item| item.id == id)
         .ok_or_else(|| err("Unknown preset. Run ptf practice list"))?;
-    if advanced && item.opponent == "none" {
+    if custom_opponent && item.opponent == "none" {
         return Err(err("Solo exercises have no opponent"));
     }
     Ok(item)
@@ -91,6 +102,9 @@ enum Command {
         /// Use CPU - Advanced on Grass Field or in a competitive preset.
         #[arg(long, conflicts_with = "action")]
         advanced: bool,
+        /// Use xtreme-CPU on Grass Field or in a competitive preset.
+        #[arg(long, conflicts_with_all = ["action", "advanced"])]
+        xtreme: bool,
     },
     /// Print the live hosted Practice summary as JSON.
     PracticeSummary {
@@ -159,7 +173,7 @@ async fn run(options: Options) -> Result<()> {
             return tui::run_with_local(options.controller, Some(local)).await;
         }
         if let Some(id) = &local.preset {
-            exercise(id, local.advanced)?;
+            exercise(id, local.advanced || local.xtreme)?;
         }
         let starter = if local.default_match || local.preset.is_some() {
             Some(selected_controller(options.controller)?)
@@ -231,6 +245,7 @@ async fn run(options: Options) -> Result<()> {
             action,
             preset,
             advanced,
+            xtreme,
         }) => {
             if action.is_some() {
                 for item in EXERCISES.iter() {
@@ -240,10 +255,13 @@ async fn run(options: Options) -> Result<()> {
             }
             let preset = preset
                 .as_deref()
-                .map(|id| exercise(id, advanced))
+                .map(|id| exercise(id, advanced || xtreme))
                 .transpose()?
                 .map(|e| e.id.as_str());
-            hosted = Some(hosted::Mode::Practice { preset, advanced });
+            hosted = Some(hosted::Mode::Practice {
+                preset,
+                opponent: cpu_level(advanced, xtreme),
+            });
             BotCommand::Run {
                 manifest: selected_controller(options.controller)?,
             }
@@ -435,6 +453,10 @@ mod tests {
             "practice --preset 1v1 --advanced",
             "match host --guest-link",
             "match host --advanced",
+            "match host --xtreme",
+            "practice --xtreme",
+            "practice --preset 1v1 --xtreme",
+            "local --preset 1v1 --xtreme",
             "match join ab123456 --replace",
             "tournament join cup --team Owls --supplied",
         ] {
@@ -446,6 +468,13 @@ mod tests {
             "local --default --config match.json",
             "local --default --bot red=bot.toml",
             "local --default --advanced",
+            "local --default --xtreme",
+            "local --xtreme",
+            "practice list --xtreme",
+            "match join ab123456 --xtreme",
+            "match host --advanced --xtreme",
+            "practice --advanced --xtreme",
+            "local --preset 1v1 --advanced --xtreme",
             "practice list --advanced",
             "match join ab123456 --advanced",
             "practice host",

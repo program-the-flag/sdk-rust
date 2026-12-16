@@ -136,9 +136,11 @@ The local server scripts snapshots and acknowledgements. Use a real match or Pra
 
 ## Read the fixture map
 
+The snapshot’s `jailbreakCooldownTicks` maps each unavailable jail owner to its remaining active ticks. After a successful rescue, steer out before the timer reaches zero or the unit goes to jail. The host sets `jailbreakCooldownSeconds` (default 15, minimum 1). See [Tagging and jail](GAME.md#tagging-and-jail).
+
 The runner supplies the current resolved configuration to setup and input callbacks. Read it again on a new fixture. Terrain contains both sides of the actual field, and roster entries give unit radii. Use the bounds to decide how much clearance your own route needs.
 
-On hosted connections the SDKs request a period clock and pickup totals with `stateFrame=3` and authored maps with `asymmetricMaps=1` and `diagonalJails=1`. Treat `config.map` as optional. Local Practice can omit the authored map on asymmetric fields. The resolved `terrain` and `teams` give the actual patches, flag positions and jails in either case.
+On hosted connections the SDKs request the period clock, pickup totals and jail timers with `stateFrame=4` and authored maps with `asymmetricMaps=1` and `diagonalJails=1`. Treat `config.map` as optional. Local Practice can omit the authored map on asymmetric fields. The resolved `terrain` and `teams` give the actual patches, flag positions and jails in either case.
 
 Node:
 

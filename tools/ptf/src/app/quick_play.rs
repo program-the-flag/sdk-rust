@@ -5,7 +5,7 @@ pub(super) struct MatchReadout {
     player_id: String,
     player_name: String,
     cpu: Option<(String, String)>,
-    advanced: bool,
+    opponent: ControllerType,
     ready: bool,
     period: Option<String>,
     tick_rate: u16,
@@ -20,7 +20,7 @@ impl MatchReadout {
             player_id: connection.team_id.clone(),
             player_name: connection.team_name.clone(),
             cpu: None,
-            advanced: false,
+            opponent: ControllerType::Cpu,
             ready: false,
             period: None,
             tick_rate: 0,
@@ -39,15 +39,9 @@ impl MatchReadout {
                 if let Some(name) = setup.and_then(|team| team.name.as_ref()) {
                     self.player_name.clone_from(name);
                 }
-                self.advanced = config
-                    .teams
-                    .iter()
-                    .any(|t| t.controller_type == ControllerType::CpuAdvanced);
-                self.cpu = config
-                    .teams
-                    .iter()
-                    .find(|t| t.controller_type.is_cpu())
-                    .map(|t| (t.id.clone(), t.name.clone()));
+                let cpu = config.teams.iter().find(|t| t.controller_type.is_cpu());
+                self.opponent = cpu.map_or(ControllerType::Cpu, |t| t.controller_type);
+                self.cpu = cpu.map(|t| (t.id.clone(), t.name.clone()));
             }
             ServerMessage::StateSnapshot(state) => {
                 self.tick = tick;
@@ -95,11 +89,7 @@ impl MatchReadout {
             format!(
                 "Opponent   {} ({})",
                 self.cpu.as_ref().map_or("Opponent", |(_, name)| name),
-                if self.advanced {
-                    "CPU - Advanced"
-                } else {
-                    "CPU"
-                }
+                cpu_label(self.opponent)
             ),
             format!("Score      {score}   ·   Game time  {clock}"),
             format!(
@@ -339,6 +329,7 @@ runner_status = true
         readout.cpu = Some(("home".into(), "Otters".into()));
         readout.tick_rate = 30;
         let mut snapshot = StateSnapshot {
+            jailbreak_cooldown_ticks: Default::default(),
             clock: None,
             phase: MatchPhase::Running,
             scores: vec![

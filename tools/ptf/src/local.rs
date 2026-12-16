@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 #[derive(Args, Default)]
 pub struct Options {
     /// Start the browser's default match against the CPU with your selected controller.
-    #[arg(long = "default", conflicts_with_all = ["attach", "config", "bot", "preset", "advanced"])]
+    #[arg(long = "default", conflicts_with_all = ["attach", "config", "bot", "preset", "advanced", "xtreme"])]
     pub default_match: bool,
     /// Browser lobby invitation supplied by the Local Practice page.
     #[arg(long)]
@@ -45,6 +45,9 @@ pub struct Options {
     /// Use CPU - Advanced for a competitive preset.
     #[arg(long, requires = "preset")]
     pub advanced: bool,
+    /// Use xtreme-CPU for a competitive preset.
+    #[arg(long, requires = "preset", conflicts_with = "advanced")]
+    pub xtreme: bool,
     /// Preload a hosted match configuration JSON file in the browser.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -62,7 +65,7 @@ pub struct Team {
     pub name: String,
     pub cpu: bool,
     #[serde(rename = "controllerType")]
-    pub controller_type: Option<String>,
+    pub controller_type: Option<program_the_flag_sdk::protocol::ControllerType>,
     pub connected: bool,
     pub ready: bool,
     #[serde(rename = "connectionNumber")]
@@ -140,8 +143,10 @@ impl LocalMatch {
             Listener::for_origin(&origin).await?
         };
         let query = if let Some(id) = &options.preset {
-            let item = crate::exercise(id, options.advanced)?;
-            let opponent = if options.advanced {
+            let item = crate::exercise(id, options.advanced || options.xtreme)?;
+            let opponent = if options.xtreme {
+                "&opponent=cpu_xtreme"
+            } else if options.advanced {
                 "&opponent=cpu_advanced"
             } else {
                 ""
@@ -422,6 +427,7 @@ async fn relay(browser: Listener, listener: TcpListener, connection: Connection)
                 .max_message_size(Some(65536))
                 .max_frame_size(Some(65536));
             let mut score_breaks = false;
+            let mut cooldowns = false;
             let handshake = accept_hdr_async_with_config(
                 stream,
                 |req: &Request, mut response: Response| {
@@ -438,6 +444,10 @@ async fn relay(browser: Listener, listener: TcpListener, connection: Connection)
                         && key == Some(connection.credential.as_str())
                         && team.as_deref() == Some(connection.team_id.as_str())
                     {
+                        cooldowns = req
+                            .uri()
+                            .query()
+                            .is_some_and(|query| query.split('&').any(|p| p == "stateFrame=4"));
                         if let Some(protocols) = req
                             .headers()
                             .get("sec-websocket-protocol")
@@ -463,16 +473,23 @@ async fn relay(browser: Listener, listener: TcpListener, connection: Connection)
                 Some(config),
             );
             if let Ok(Ok(socket)) = timeout(Duration::from_secs(5), handshake).await {
-                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((socket, score_breaks));
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                    socket,
+                    score_breaks,
+                    cooldowns,
+                ));
             }
         }
     };
-    let (mut browser, (mut bot, score_breaks)) = tokio::try_join!(
+    let (mut browser, (mut bot, score_breaks, cooldowns)) = tokio::try_join!(
         async {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(browser.accept_browser().await?)
         },
         bot_handshake
     )?;
+    if cooldowns {
+        browser.send(Message::Text("stateFrame=4".into())).await?;
+    }
     loop {
         tokio::select! {
             msg = browser.next() => match msg.transpose()? {
@@ -535,7 +552,11 @@ mod tests {
                 .insert("origin", origin.parse().unwrap());
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}/controller", listener.local_addr().unwrap());
+            let state_query = if subscribe { "?stateFrame=4" } else { "" };
+            let url = format!(
+                "ws://{}/controller{state_query}",
+                listener.local_addr().unwrap()
+            );
             let mut bot_request = url.as_str().into_client_request().unwrap();
             let headers = bot_request.headers_mut();
             headers.insert("x-ptf-team-id", "red".parse().unwrap());
@@ -560,6 +581,12 @@ mod tests {
                 response.headers().contains_key("sec-websocket-protocol"),
                 subscribe
             );
+            if subscribe {
+                assert_eq!(
+                    page.next().await.unwrap().unwrap(),
+                    Message::text("stateFrame=4")
+                );
+            }
             let frames = [
                 Message::text(r#"{"type":"score_break","payload":{"countdown":null}}"#),
                 Message::binary(vec![1, 2, 3]),

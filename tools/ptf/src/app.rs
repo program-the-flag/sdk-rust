@@ -25,6 +25,23 @@ use std::{
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+fn next_opponent(level: ControllerType) -> ControllerType {
+    match level {
+        ControllerType::Cpu => ControllerType::CpuAdvanced,
+        ControllerType::CpuAdvanced => ControllerType::CpuXtreme,
+        _ => ControllerType::Cpu,
+    }
+}
+
+fn cpu_label(level: ControllerType) -> &'static str {
+    match level {
+        ControllerType::CpuAdvanced => "CPU - Advanced",
+        ControllerType::CpuXtreme => "xtreme-CPU",
+        ControllerType::Cpu => "CPU",
+        ControllerType::External => "External",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PracticeField {
     Scripted,
@@ -397,7 +414,7 @@ pub struct App {
     settings: Settings,
     api: PlayerClient,
     signed_in: bool,
-    advanced_practice: bool,
+    practice_opponent: ControllerType,
     pending: Option<Item>,
     after_selection: Option<Item>,
     imported_event: Option<Zeroizing<String>>,
@@ -476,7 +493,7 @@ impl App {
             journal,
             validation: Default::default(),
             signed_in: false,
-            advanced_practice: false,
+            practice_opponent: ControllerType::Cpu,
             pending: None,
             after_selection: None,
             imported_event: None,
@@ -1032,7 +1049,10 @@ impl App {
                 }
                 let path = self.manifest()?.to_path_buf();
                 self.open_local(crate::local::Options {
-                    advanced: self.advanced_practice && item.opponent == "cpu",
+                    advanced: self.practice_opponent == ControllerType::CpuAdvanced
+                        && item.opponent == "cpu",
+                    xtreme: self.practice_opponent == ControllerType::CpuXtreme
+                        && item.opponent == "cpu",
                     preset: Some(item.id.clone()),
                     ..Default::default()
                 })
@@ -1184,8 +1204,8 @@ impl App {
                     .preset()
                     .and_then(|(id, _, _)| self.event_grants.get(id));
                 let mut setup = field.setup();
-                if self.advanced_practice && field.competitive() {
-                    setup["opponent"] = json!(ControllerType::CpuAdvanced);
+                if self.practice_opponent != ControllerType::Cpu && field.competitive() {
+                    setup["opponent"] = json!(self.practice_opponent);
                 }
                 let arena = self
                     .api
@@ -1317,7 +1337,9 @@ impl App {
                 }
             }
             Action::QuickPlay(controller) => self.quick_play(controller, cancel).await?,
-            Action::ToggleOpponent => self.advanced_practice = !self.advanced_practice,
+            Action::ToggleOpponent => {
+                self.practice_opponent = next_opponent(self.practice_opponent)
+            }
             Action::CreateMatch => {
                 let minutes = if get(4).is_empty() {
                     5
@@ -1335,7 +1357,12 @@ impl App {
                         "" | "cpu" => "cpu",
                         "external" => "external",
                         "cpu_advanced" => "cpu_advanced",
-                        _ => return Err(err("Opponent must be cpu, cpu_advanced or external")),
+                        "cpu_xtreme" => "cpu_xtreme",
+                        _ => {
+                            return Err(err(
+                                "Opponent must be cpu, cpu_advanced, cpu_xtreme or external",
+                            ));
+                        }
                     };
                     config["teams"][0]["controllerType"] = json!(ControllerType::External);
                     config["teams"][1]["controllerType"] = json!(team_type);
@@ -2011,7 +2038,7 @@ mod menu_tests {
             if let Some(item) = switch {
                 let (_tx, mut cancel) = watch::channel(false);
                 app.select(item.clone(), &mut cancel).await.unwrap();
-                assert!(app.advanced_practice);
+                assert_eq!(app.practice_opponent, ControllerType::CpuAdvanced);
                 assert!(
                     app.cached_view()
                         .await
@@ -2019,6 +2046,17 @@ mod menu_tests {
                         .iter()
                         .any(|s| s.contains("vs CPU - Advanced"))
                 );
+                app.select(item.clone(), &mut cancel).await.unwrap();
+                assert_eq!(app.practice_opponent, ControllerType::CpuXtreme);
+                assert!(
+                    app.cached_view()
+                        .await
+                        .details
+                        .iter()
+                        .any(|s| s.contains("vs xtreme-CPU"))
+                );
+                app.select(item.clone(), &mut cancel).await.unwrap();
+                assert_eq!(app.practice_opponent, ControllerType::Cpu);
             }
         }
     }
@@ -2225,6 +2263,7 @@ mod menu_tests {
         for (cpu, name, label) in [
             (ControllerType::Cpu, "", "assigned automatically"),
             (ControllerType::CpuAdvanced, "Player", "Player"),
+            (ControllerType::CpuXtreme, "Challenger", "Challenger"),
             (ControllerType::Cpu, "Study side", "Study side"),
         ] {
             app.settings.current_mut().set_team_name(name);

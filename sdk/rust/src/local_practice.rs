@@ -1,5 +1,6 @@
 //! Pair an ordinary Practice controller with the browser running the simulation.
 use super::{Client, Error, HANDSHAKE_TIMEOUT, MAX_MESSAGE_BYTES, Session, SessionRole};
+use futures_util::SinkExt;
 use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, accept_hdr_async_with_config,
@@ -70,7 +71,15 @@ impl Listener {
                 "Local Practice requires a practice client".into(),
             ));
         }
-        let socket = self.accept_browser().await?;
+        let mut socket = self.accept_browser().await?;
+        if client.join.role == SessionRole::Controller {
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    "stateFrame=4",
+                ))
+                .await
+                .map_err(Error::transport)?;
+        }
         let mut join = client.join.clone();
         join.credential = None;
         timeout(HANDSHAKE_TIMEOUT, client.join_socket(socket, join, true))

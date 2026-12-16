@@ -30,6 +30,7 @@ struct Frame(
     Vec<UnitRow>,
     Vec<FlagRow>,
     #[serde(default)] Option<(Option<MatchClock>, Vec<u32>)>,
+    #[serde(default)] Option<Vec<u32>>,
 );
 
 fn identifier(value: &str) -> bool {
@@ -85,11 +86,12 @@ impl Decoder {
             units,
             flags,
             extra,
+            cooldowns,
         ) = Frame::deserialize(&mut de).map_err(Error::protocol)?;
         if de.position() != bytes.len() as u64
             || !matches!(
-                (wire, bytes[0], extra.is_some()),
-                (2, 0x9b, false) | (3, 0x9c, true)
+                (wire, bytes[0], extra.is_some(), cooldowns.is_some()),
+                (2, 0x9b, false, false) | (3, 0x9c, true, false) | (4, 0x9d, true, true)
             )
             || !(1..=MAX_WIRE_INTEGER).contains(&version)
             || tick > MAX_WIRE_INTEGER
@@ -97,6 +99,14 @@ impl Decoder {
             return Err(Error::protocol("invalid state header or trailing bytes"));
         }
         let (clock, pickups) = extra.unwrap_or_else(|| (None, vec![0; scores.len()]));
+        if cooldowns.as_ref().is_some_and(|ticks| {
+            ticks.len() != scores.len()
+                || ticks
+                    .iter()
+                    .any(|&v| v > u32::from(u16::MAX) * u32::from(MAX_TICK_RATE_HZ))
+        }) {
+            return Err(Error::protocol("invalid jailbreak cooldowns"));
+        }
         if pickups.len() != scores.len() {
             return Err(Error::protocol("invalid flag pickup count"));
         }
@@ -163,6 +173,12 @@ impl Decoder {
             return Ok(Decoded::Stale);
         }
         let snapshot = StateSnapshot {
+            jailbreak_cooldown_ticks: team_ids
+                .iter()
+                .zip(cooldowns.unwrap_or_default())
+                .filter(|(_, left)| *left > 0)
+                .map(|(id, left)| (id.clone(), left))
+                .collect(),
             clock,
             phase,
             scores: scores
@@ -256,6 +272,19 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn jailbreak_cooldown_frames() {
+        let mut decoder = Decoder::default();
+        for (frame, remaining) in [("cooldown", 450), ("cooldownDynamic", 447)] {
+            let Decoded::Snapshot(_, state, _) = decoder.decode(&fixture(frame)).unwrap() else {
+                panic!("no snapshot")
+            };
+            assert_eq!(state.jailbreak_cooldown_ticks.len(), 1);
+            assert_eq!(state.jailbreak_cooldown_ticks["blue"], remaining);
+            assert!(state.clock.unwrap().overtime);
+        }
     }
 
     #[test]

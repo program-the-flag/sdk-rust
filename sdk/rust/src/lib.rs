@@ -199,7 +199,7 @@ impl Client {
         };
         uri.path_and_query = Some(
             format!(
-                "{path}{separator}asymmetricMaps=1&diagonalJails=1&stateFrame=3{metrics_query}"
+                "{path}{separator}asymmetricMaps=1&diagonalJails=1&stateFrame=4{metrics_query}"
             )
             .parse()
             .map_err(Error::transport)?,

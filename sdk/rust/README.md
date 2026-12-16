@@ -80,7 +80,7 @@ and secure `wss://` endpoints. The TLS backend uses the platform trust store.
 
 ## Browser-local Practice
 
-Open [Local Practice](https://programtheflag.dev/practice/local/). Select a map, set **Runners per team** and choose **External**, **CPU** or **CPU - Advanced** for each team, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and click **Copy command**. The browser starts waiting automatically. Run the command from this checkout. If you copy the text manually or clipboard access fails, return to the browser and click **Connect**. It runs your strategy in `bot/controller.rs`. Allow local-network access and wait for **Ready** before clicking **Start match**. **Reset match** keeps the current process running. To load edits, choose **Reconnect edited bot**, stop the old process if needed and run the fresh command. Check that the connection number changes. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
+Open [Local Practice](https://programtheflag.dev/practice/local/). Select a map, set **Runners per team** and choose **External**, **CPU**, **CPU - Advanced** or **xtreme-CPU** for each team, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and click **Copy command**. The browser starts waiting automatically. Run the command from this checkout. If you copy the text manually or clipboard access fails, return to the browser and click **Connect**. It runs your strategy in `bot/controller.rs`. Allow local-network access and wait for **Ready** before clicking **Start match**. **Reset match** keeps the current process running. To load edits, choose **Reconnect edited bot**, stop the old process if needed and run the fresh command. Check that the connection number changes. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
 
 ## Connect to a reserved team
 
@@ -196,8 +196,8 @@ Duplicate IDs and invalid axes still fail locally before filtering.
 ## Hosted CPU teams
 
 A team's `controller_type` defaults to `ControllerType::External`. A host can
-choose `ControllerType::Cpu` or `ControllerType::CpuAdvanced` in the lobby.
-Both reject external joins with `cpu_team` and record their inputs in replays.
+choose `ControllerType::Cpu`, `ControllerType::CpuAdvanced` or `ControllerType::CpuXtreme` in the lobby.
+All three reject external joins with `cpu_team` and record their inputs in replays.
 
 ## Build and test
 

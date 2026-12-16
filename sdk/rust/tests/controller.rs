@@ -217,6 +217,10 @@ async fn send_inputs_keeps_neutral_rows_in_hosted_and_invited_local_practice() {
         let (mut peer, _) = tokio_tungstenite::client_async(request, stream)
             .await
             .unwrap();
+        assert_eq!(
+            peer.next().await.unwrap().unwrap().into_text().unwrap(),
+            "stateFrame=4"
+        );
         assert_eq!(command(&mut peer).await["type"], "join");
         reply(
             &mut peer,

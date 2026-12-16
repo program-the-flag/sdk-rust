@@ -27,6 +27,9 @@ pub enum Match {
         /// Play against CPU - Advanced.
         #[arg(long)]
         advanced: bool,
+        /// Play against xtreme-CPU.
+        #[arg(long, conflicts_with = "advanced")]
+        xtreme: bool,
         #[arg(long)]
         guest_link: bool,
     },
@@ -44,7 +47,7 @@ pub enum Match {
 pub enum Mode {
     Practice {
         preset: Option<&'static str>,
-        advanced: bool,
+        opponent: ControllerType,
     },
     Match(Match),
 }
@@ -366,17 +369,14 @@ pub async fn run(
             minutes,
             guest_link,
             advanced,
+            xtreme,
         }) => {
             let mut cfg: MatchConfig = serde_json::from_value(api.match_defaults().await?)?;
             let [player, cpu] = cfg.teams.as_mut_slice() else {
                 return Err(err("Expected two default teams"));
             };
             player.controller_type = ControllerType::External;
-            cpu.controller_type = if advanced {
-                ControllerType::CpuAdvanced
-            } else {
-                ControllerType::Cpu
-            };
+            cpu.controller_type = crate::cpu_level(advanced, xtreme);
             let arena = api
                 .create_match(&json!({
                     "config": cfg,
@@ -399,13 +399,13 @@ pub async fn run(
             }
             result
         }
-        Mode::Practice { preset, advanced } => {
+        Mode::Practice { preset, opponent } => {
             let mut settings = preset.map_or_else(
                 || json!({"mapId":"grass_field"}),
                 |id| json!({"presetId":id}),
             );
-            if advanced {
-                settings["opponent"] = json!(ControllerType::CpuAdvanced);
+            if opponent != ControllerType::Cpu {
+                settings["opponent"] = json!(opponent);
             }
             let arena = api.create_practice(&settings).await?;
             let id = field(&arena, "arenaId")?;

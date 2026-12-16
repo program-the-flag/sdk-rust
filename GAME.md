@@ -141,7 +141,9 @@ A tag sends the invader to the defender's jail. A hazard sends it to the opponen
 
 1. Find jailed teammates. Inspect `jailed` and `jailLocked` in Node, `jailed()` and `jailLocked()` in Java, or `jailed` and `jail_locked` in Rust. Locate the holding jail by comparing their positions with opposing jail rectangles.
 2. Wait for the lock to clear. It lasts **five seconds of active play by default** (`jailLockSeconds` or `jail_lock_seconds`). Pauses and score breaks do not count. An unlocked prisoner can steer inside the jail but cannot free itself.
-3. Send a free teammate from outside the jail so its **center crosses inside** without being tagged. That entry frees all unlocked teammates there, in place. If someone unlocks later, leave and enter again. Waiting inside cannot trigger another rescue.
+3. Send a free teammate from outside the jail so its **center crosses inside** without being tagged. That entry frees all unlocked teammates there, in place. A single entry can free multiple prisoners. Waiting inside cannot trigger another rescue.
+4. **Leave the jail immediately.** Successful rescues on the same tick start one shared cooldown for that jail. For 15 seconds of active play by default (`jailbreakCooldownSeconds`, minimum 1), no team can rescue anyone there. When the dashed outline becomes solid, every free unit whose center is inside or on the edge goes to jail. That includes rescuers and late arrivals. They return their flags and start normal locks. Existing prisoners keep their locks.
+5. Check the jail owner’s remaining ticks in `state.jailbreakCooldownTicks[ownerId] ?? 0` (Node), `state.jailbreakCooldownTicks().getOrDefault(ownerId, 0)` (Java) or `state.jailbreak_cooldown_ticks.get(owner_id).copied().unwrap_or(0)` (Rust). Divide by the tick rate for seconds. Pauses and score breaks freeze cooldowns. Field resets clear them. Wait for both the cooldown and the prisoner’s lock to end before crossing in again.
 
 Solo Practice and games with three or more teams have no jail points. If **every unit on the field** is jailed, the field resets after one second without a score countdown or placement window.
 
@@ -246,7 +248,7 @@ Lobby → setup() → acknowledgement → Ready → start → Running → inputs
 
 The snapshot phases are `lobby`, `running` and `paused` (Rust `MatchPhase::Lobby`, `Running`, `Paused`). Ready is a team signal. The host starts a normal match. Online Practice starts on readiness. In a manual Local Practice lobby, start in the browser.
 
-The runner calls `inputs` only on eligible running snapshots. A pause suspends calls, clears active controls and freezes the simulation clock. A score break freezes physics and jail locks while ticks and eligible callbacks continue. A scoreless all-jailed retry also ends with a round reset. Match completion is signaled through the session or tournament result. There is no `finished` strategy phase.
+The runner calls `inputs` only on eligible running snapshots. A pause suspends calls, clears active controls and freezes the simulation clock. A score break freezes physics, jail locks and jailbreak cooldowns while ticks and eligible callbacks continue. A scoreless all-jailed retry also ends with a round reset. Match completion is signaled through the session or tournament result. There is no `finished` strategy phase.
 
 ## Tournament lifecycle
 

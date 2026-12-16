@@ -15,6 +15,8 @@ pub const DEFAULT_UPDATE_RATE_HZ: u16 = 20;
 pub const DEFAULT_MAX_INPUT_RATE_HZ: u16 = 30;
 /// Default seconds a tagged unit must wait before it can be freed.
 pub const DEFAULT_JAIL_LOCK_SECONDS: u16 = 5;
+/// Active seconds a jail stays unavailable after a successful rescue.
+pub const DEFAULT_JAILBREAK_COOLDOWN_SECONDS: u16 = 15;
 /// Fraction of top speed a flag carrier keeps by default.
 pub const DEFAULT_FLAG_SPEED_MULTIPLIER: f32 = 0.99;
 /// Highest configurable input batch limit per controller per second.
@@ -53,6 +55,10 @@ pub const MAX_FIELD_DIMENSION: f32 = 9_000.0;
 
 const fn default_max_input_rate_hz() -> u16 {
     DEFAULT_MAX_INPUT_RATE_HZ
+}
+
+const fn default_jailbreak_cooldown_seconds() -> u16 {
+    DEFAULT_JAILBREAK_COOLDOWN_SECONDS
 }
 
 const fn default_jail_lock_seconds() -> u16 {
@@ -164,6 +170,9 @@ pub struct MatchConfig {
     /// Seconds of active play after a tag or hazard before a prisoner can move or be rescued.
     #[serde(default = "default_jail_lock_seconds")]
     pub jail_lock_seconds: u16,
+    /// Active seconds before another rescue. Free units still inside at expiry are jailed.
+    #[serde(default = "default_jailbreak_cooldown_seconds")]
+    pub jailbreak_cooldown_seconds: u16,
     /// Playable rectangular field dimensions in world units.
     pub field: FieldConfig,
     /// Number of flags defended by each team.
@@ -408,12 +417,14 @@ pub enum ControllerType {
     Cpu,
     /// Coordinated, predictive opponent running on the same simulation.
     CpuAdvanced,
+    /// Perimeter defense, coordinated interceptions and pressure-aware attacks.
+    CpuXtreme,
 }
 
 impl ControllerType {
-    /// Both built-in controllers reserve the slot and provide their own inputs.
+    /// Built-in controllers reserve the slot and provide their own inputs.
     pub fn is_cpu(&self) -> bool {
-        matches!(self, Self::Cpu | Self::CpuAdvanced)
+        matches!(self, Self::Cpu | Self::CpuAdvanced | Self::CpuXtreme)
     }
 
     /// True for a team waiting for an external program to control it.
@@ -972,6 +983,9 @@ pub struct StateSnapshot {
     /// Current period and countdown. Absent for practice and untimed play.
     #[serde(default)]
     pub clock: Option<MatchClock>,
+    /// Remaining active ticks per cooling jail, keyed by its owning team ID.
+    #[serde(default)]
+    pub jailbreak_cooldown_ticks: BTreeMap<TeamId, u32>,
     /// Cumulative points and flag pickups by team.
     pub scores: Vec<TeamScore>,
     /// Teams participating in this match or fixture.
@@ -1093,6 +1107,9 @@ pub struct GameEvent {
     pub other_unit_id: Option<UnitId>,
     /// Flag involved in the event, when applicable.
     pub flag_id: Option<FlagId>,
+    /// Number of previously free units caught when a jailbreak cooldown ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejailed_count: Option<u16>,
     /// World-space event location when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<Vec2>,
@@ -1122,6 +1139,10 @@ pub enum GameEventKind {
     Tagged,
     /// A free teammate entered jail and released eligible units.
     Jailbreak,
+    /// The jail owned by teamId has started its shared rescue cooldown.
+    JailbreakCooldownStarted,
+    /// The jail owned by teamId reopened after catching any free units inside.
+    JailbreakCooldownEnded,
     /// A unit took an opposing flag.
     FlagPickedUp,
     /// A carrier lost its flag.

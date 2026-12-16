@@ -20,6 +20,7 @@ impl Field {
         };
         let mut teams = Vec::new();
         let mut state = StateSnapshot {
+            jailbreak_cooldown_ticks: Default::default(),
             clock: None,
             phase: MatchPhase::Lobby,
             teams: vec![],
@@ -105,6 +106,7 @@ impl Field {
             update_rate_hz: 15,
             max_input_rate_hz: if large { 10 } else { 15 },
             jail_lock_seconds: 5,
+            jailbreak_cooldown_seconds: 15,
             field: FieldConfig {
                 width: 2.0 * half,
                 height: 60.0,
