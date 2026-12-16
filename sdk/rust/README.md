@@ -18,13 +18,13 @@ The command opens the demo in your default browser and pairs automatically. Allo
 
 The capture demo uses its own scripts. From this public SDK checkout, run `cargo run --bin ptf` to open the player menu. Choose **Local Practice** and allow local-network access in the browser if prompted. No account is required.
 
-1. Select **Grass Field** (`grass_field`), two runners per team, Team 1 **External** and Team 2 **CPU**. Click **Apply settings**.
+1. Select **Grass Field** (`grass_field`), two runners per team, Team 1 **External** and Team 2 **CPU**. Click **Apply settings** and check the roster and flags under **Applied settings**.
 2. In the terminal, choose **Assign bot to …** and accept `bot/controller.rs`.
 3. When your team is ready, click **Start match** in the browser. Watch North and South sprint toward the flag. The carrier brakes and turns before heading home.
 
 ## 3. Edit your bot and test it offline
 
-Follow [Build your bot](https://programtheflag.dev/how-to-play.html#bot) to change only `return_with_flag` in `bot/controller.rs`. Save, click **Reset match** in the browser, choose **Restart …** in the terminal, then start the match again. Compare the carrier’s running turn with the original stop. The lesson includes the original function to undo the edit.
+Follow [Build your bot](https://programtheflag.dev/how-to-play.html#bot) to change only `return_with_flag` in `bot/controller.rs`. Save, click **Reset match** in the browser, choose **Restart …** in the terminal, then wait for **Ready** with a new connection number and start the match again. Compare the carrier’s running turn with the original stop. The lesson includes the original function to undo the edit.
 
 After editing your strategy, run `cargo run --locked --bin ptf -- bot test` or choose **Bots → Test my bot**. The [offline check](../../PLAYER_GUIDE.md#test-your-bot) runs the actual controller through a match and tournament, including resets, disconnects and a new roster. Append the path to a trusted `bot.toml` to test a separate project.
 
@@ -70,7 +70,7 @@ and secure `wss://` endpoints. The TLS backend uses the platform trust store.
 
 ## Browser-local Practice
 
-Open [Local Practice](https://programtheflag.dev/practice/local/). Select a map and choose **External**, **CPU** or **CPU - Advanced** for each team, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and run the complete command from this checkout. It runs your strategy in `bot/controller.rs`. Allow local-network access, then click **Start match** in the browser. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
+Open [Local Practice](https://programtheflag.dev/practice/local/). Select a map, set **Runners per team** and choose **External**, **CPU** or **CPU - Advanced** for each team, then click **Apply settings**. Open **Connect bot** for your team, select Rust, and click **Copy command**. The browser starts waiting automatically. Run the command from this checkout. If you copy the text manually or clipboard access fails, return to the browser and click **Connect**. It runs your strategy in `bot/controller.rs`. Allow local-network access and wait for **Ready** before clicking **Start match**. **Reset match** keeps the current process running. To load edits, choose **Reconnect edited bot**, stop the old process if needed and run the fresh command. Check that the connection number changes. Each external team can use a separate checkout. The **Local Practice** action in `ptf` can also manage all of your projects in one terminal.
 
 ## Connect to a reserved team
 

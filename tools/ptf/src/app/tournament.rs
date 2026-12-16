@@ -173,11 +173,36 @@ impl App {
                         None => name.into(),
                     });
                 }
+                if let Some(live) = live
+                    && event["isOwner"] == true
+                {
+                    details.push(readiness(fixture, live));
+                }
                 details.extend(outcome(event, fixture, live));
                 fixture_actions(id, event, stage, index, items);
             }
             _ => {
-                details.push(value(event, "title").into());
+                if event["isOwner"] == true {
+                    details.push(format!(
+                        "{} · Registered teams  {}",
+                        value(event, "title"),
+                        entries(&tournament["config"]["teams"]).len()
+                    ));
+                    for live in entries(&event["liveFixtures"]).filter(|l| l["phase"] == "lobby") {
+                        if let (Some(stage), Some(index)) =
+                            (live["stage"].as_u64(), live["index"].as_u64())
+                        {
+                            let (stage, index) = (stage as usize, index as usize);
+                            let fixture = &tournament["rounds"][stage][index];
+                            items.push(Item::new(
+                                format!("Fixture {} · {}", index + 1, readiness(fixture, live)),
+                                Action::Open(Page::Fixture(id.into(), stage, index)),
+                            ));
+                        }
+                    }
+                } else {
+                    details.push(value(event, "title").into());
+                }
                 if let Some(champion) = tournament["champion"].as_str() {
                     details.push(format!("Champion  {}", team_name(event, champion)));
                 }
@@ -350,6 +375,18 @@ fn team_name<'a>(event: &'a Value, id: &str) -> &'a str {
         .find(|t| t["id"] == id)
         .and_then(|t| t["name"].as_str())
         .unwrap_or("Unknown team")
+}
+
+fn readiness(fixture: &Value, live: &Value) -> String {
+    let total = entries(&fixture["teams"]).len();
+    let ready = live["readyTeams"]
+        .as_u64()
+        .map(|n| format!("{n}/{total}"))
+        .unwrap_or_else(|| "unavailable".into());
+    format!(
+        "Ready {ready} · connected {}/{total}",
+        live["players"].as_u64().unwrap_or_default()
+    )
 }
 
 fn live_fixture(event: &Value, stage: usize, index: usize) -> Option<&Value> {
@@ -581,6 +618,19 @@ pub(super) fn organizer_items(id: &str, event: &Value, items: &mut Vec<Item>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_counts_setups_separately_and_handles_older_servers() {
+        let fixture = json!({"teams":["one","two"]});
+        assert_eq!(
+            readiness(&fixture, &json!({"players":2,"readyTeams":1})),
+            "Ready 1/2 · connected 2/2"
+        );
+        assert_eq!(
+            readiness(&fixture, &json!({"players":2})),
+            "Ready unavailable · connected 2/2"
+        );
+    }
 
     fn championship() -> Value {
         json!({

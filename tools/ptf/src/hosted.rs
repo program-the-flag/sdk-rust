@@ -6,7 +6,7 @@ use crate::{
     enter, env_required, err,
 };
 use program_the_flag_sdk::{
-    player::PlayerClient,
+    player::{PlayerClient, PlayerError},
     protocol::{ControllerType, MatchConfig, ServerMessage},
 };
 use serde_json::{Value, json};
@@ -91,7 +91,13 @@ fn browser_team(id: &str) -> Result<Option<Connection>> {
     Ok(Some(connection))
 }
 
-async fn join(api: &PlayerClient, input: &str, replace: bool, guest: bool) -> Result<Connection> {
+async fn join(
+    api: &PlayerClient,
+    input: &str,
+    replace: bool,
+    guest: bool,
+    team_name: &str,
+) -> Result<Connection> {
     let games = api.list_games().await?;
     let id = resolve_lobby(&games, &api.origin(), input)?;
     let game = games
@@ -130,7 +136,7 @@ async fn join(api: &PlayerClient, input: &str, replace: bool, guest: bool) -> Re
         }
         api.join_match(
             &id,
-            env::var("PTF_TEAM_NAME").ok().as_deref(),
+            Some(team_name),
             env::var("PTF_MATCH_PASSWORD").ok().as_deref(),
         )
         .await?
@@ -222,6 +228,25 @@ async fn host(
     }
 }
 
+// A transport disconnect alone is not proof of termination. Check the
+// owner endpoint during the runner's reconnect delay, before a stale handshake.
+pub(super) async fn practice_gone(api: &PlayerClient, id: &str) -> bool {
+    matches!(api.practice_summary(id).await,
+        Err(PlayerError::Api { status: 404, code, .. }) if code == "arena_not_found")
+}
+
+async fn external_end(api: &PlayerClient, id: &str, journal: &Journal) {
+    let mut checked = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let disconnected = journal.status().as_deref() == Some("disconnected");
+        if disconnected && !checked && practice_gone(api, id).await {
+            return;
+        }
+        checked = disconnected;
+    }
+}
+
 pub async fn run(
     mode: Mode,
     bot: &Bot,
@@ -250,6 +275,10 @@ pub async fn run(
         _ = &mut interrupt => return Ok(()),
         result = enter::account() => result?,
     };
+    let team_name = env::var("PTF_TEAM_NAME")
+        .ok()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(team_name);
     api.on_capacity_retry(|wait| {
         eprintln!("Server is at capacity. Retrying in {}s.", wait.as_secs())
     });
@@ -260,7 +289,7 @@ pub async fn run(
             replace,
             guest_link,
         }) => {
-            let connection = join(&api, &id, replace, guest_link).await?;
+            let connection = join(&api, &id, replace, guest_link, &team_name).await?;
             tokio::select! {
                 biased;
                 _ = &mut interrupt => Ok(()),
@@ -285,7 +314,7 @@ pub async fn run(
                 .create_match(&json!({
                     "config": cfg,
                     "access": { "visibility": "public" },
-                    "claimTeam": { "name": env::var("PTF_TEAM_NAME").ok() },
+                    "claimTeam": { "name": team_name },
                 }))
                 .await?;
             let id = field(&arena, "matchId")?;
@@ -327,10 +356,25 @@ pub async fn run(
             let result = tokio::select! {
                 biased;
                 _ = &mut interrupt => Ok(()),
+                _ = external_end(&api, id, journal) => {
+                    println!("Practice ended");
+                    return Ok(());
+                }
                 result = play => result,
             };
-            api.end_practice(id).await?;
-            result
+            match api.end_practice(id).await {
+                Err(PlayerError::Api {
+                    status: 404, code, ..
+                }) if code == "arena_not_found" => {
+                    println!("Practice ended");
+                    Ok(())
+                }
+                cleanup => {
+                    result?;
+                    cleanup?;
+                    Ok(())
+                }
+            }
         }
     }
 }

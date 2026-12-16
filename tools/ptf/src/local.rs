@@ -48,12 +48,12 @@ pub struct Options {
     /// Assign a trusted bot project to a team. Repeat for additional teams.
     #[arg(long, value_name = "TEAM=PATH")]
     pub bot: Vec<String>,
-    /// Origin serving the signed-in Local Practice page.
+    /// Origin serving the Local Practice page.
     #[arg(long)]
     pub origin: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct Team {
     pub id: String,
     pub name: String,
@@ -62,7 +62,20 @@ pub struct Team {
     pub controller_type: Option<String>,
     pub connected: bool,
     pub ready: bool,
+    #[serde(rename = "connectionNumber")]
+    connection_number: Option<u64>,
+    managed: Option<bool>,
     invite: Option<String>,
+}
+
+impl Team {
+    fn confirms_launch(&self, phase: &str, previous: Option<u64>) -> bool {
+        // Older browsers only report connected/ready. Stop already observed a disconnect.
+        self.connected
+            && self.managed != Some(false)
+            && (previous.is_none() || self.connection_number > previous)
+            && (self.ready || matches!(phase, "running" | "paused"))
+    }
 }
 
 #[derive(Default, Clone, Deserialize, PartialEq)]
@@ -249,8 +262,22 @@ impl LocalMatch {
         Ok(changed)
     }
 
-    pub fn stop(&mut self, team: &str) {
-        self.bots.remove(team);
+    pub async fn stop(&mut self, team: &str) -> Result<()> {
+        if let Some(mut bot) = self.bots.remove(team) {
+            bot.relay.abort();
+            if !bot.relay.is_finished() {
+                let _ = (&mut bot.relay).await;
+            }
+            bot.process.stop_and_wait().await?;
+            timeout(
+                Duration::from_secs(8),
+                self.lobby
+                    .wait_for(|s| !s.teams.iter().any(|t| t.id == team && t.connected)),
+            )
+            .await
+            .map_err(|_| err("Check the browser for a disconnected team before retrying"))??;
+        }
+        Ok(())
     }
 
     pub async fn launch(
@@ -260,7 +287,10 @@ impl LocalMatch {
         cancel: &mut watch::Receiver<bool>,
         logs: &Journal,
     ) -> Result<()> {
+        // A failed rebuild must never leave the old controller playing or marked Ready.
+        self.stop(team).await?;
         let bot = Bot::load(path)?;
+        self.projects.insert(team.into(), path.into());
         let journal = Journal::default();
         if let Err(error) = bot.prepare(&journal, cancel).await {
             let lines = journal.lines();
@@ -279,15 +309,6 @@ impl LocalMatch {
                     .join("\n")
             )));
         }
-        if self.running(team) {
-            self.stop(team);
-            timeout(
-                Duration::from_secs(8),
-                self.lobby
-                    .wait_for(|s| s.teams.iter().any(|t| t.id == team && !t.connected)),
-            )
-            .await??;
-        }
         let slot = self
             .lobby
             .borrow()
@@ -300,7 +321,17 @@ impl LocalMatch {
             .invite
             .filter(|_| !slot.cpu && !slot.connected)
             .ok_or_else(|| err(format!("Team {team} is already occupied")))?;
-        let browser = Listener::invited(&self.origin, &invite).await?;
+        let browser = match Listener::invited(&self.origin, &invite).await {
+            Ok(listener) => listener,
+            Err(_) => {
+                self.commands
+                    .send(json!({"type":"renew","team":team,"invite":invite}))
+                    .await?;
+                return Err(err(
+                    "Cannot open the local port. If it is in use, choose New command in the browser, then assign the bot again.",
+                ));
+            }
+        };
         let controller = TcpListener::bind(("127.0.0.1", 0)).await?;
         let mut bytes = [0; 24];
         getrandom::fill(&mut bytes).map_err(|e| err(e.to_string()))?;
@@ -312,17 +343,16 @@ impl LocalMatch {
             team_name: slot.name,
             role: "controller",
         };
+        let process = bot.start(&connection, &journal)?;
         self.commands
             .send(json!({"type":"connect","team":team,"invite":invite}))
             .await?;
-        let process = bot.start(&connection, &journal)?;
         let relay_log = journal.clone();
         let relay = tokio::spawn(async move {
             if let Err(error) = relay(browser, controller, connection).await {
                 relay_log.log(format!("Local connection ended: {error}"));
             }
         });
-        self.projects.insert(team.into(), path.into());
         self.bots.insert(
             team.into(),
             ManagedBot {
@@ -332,7 +362,43 @@ impl LocalMatch {
                 cursor: 0,
             },
         );
-        Ok(())
+        let result = tokio::select! {
+            result = self.wait_for_controller(team, slot.connection_number) => result,
+            _ = cancel.wait_for(|cancelled| *cancelled) => Err(err("Launch cancelled")),
+            _ = tokio::time::sleep(Duration::from_secs(30)) =>
+                Err(err("Timed out waiting for the bot. Allow local-network access in the browser and assign the bot again.")),
+        };
+        if result.is_err() {
+            self.poll(logs)?;
+            self.stop(team).await?;
+            let _ = self
+                .commands
+                .send(json!({"type":"renew","team":team,"invite":invite}))
+                .await;
+        }
+        result
+    }
+
+    async fn wait_for_controller(&mut self, team: &str, previous: Option<u64>) -> Result<()> {
+        let bot = self.bots.get_mut(team).expect("just launched");
+        loop {
+            {
+                let lobby = self.lobby.borrow_and_update();
+                let slot = lobby
+                    .teams
+                    .iter()
+                    .find(|t| t.id == team && !t.cpu)
+                    .ok_or_else(|| err("The browser no longer has this external team"))?;
+                if slot.confirms_launch(&lobby.phase, previous) {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                result = self.lobby.changed() => result?,
+                status = bot.process.wait() => return Err(err(format!("Bot exited before connecting ({}). Check Logs.", status?))),
+                _ = &mut bot.relay => return Err(err("Bot disconnected before startup completed. Check Logs.")),
+            }
+        }
     }
 }
 
@@ -426,6 +492,29 @@ async fn relay(browser: Listener, listener: TcpListener, connection: Connection)
 mod tests {
     use super::*;
     use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+    #[test]
+    fn restart_requires_a_new_managed_connection_and_lobby_readiness() {
+        let mut team: Team = serde_json::from_value(json!({
+            "id": "red", "name": "Red", "cpu": false, "connected": true, "ready": true
+        }))
+        .unwrap();
+        assert!(team.confirms_launch("lobby", None));
+        team.managed = Some(true);
+        team.connection_number = Some(2);
+        assert!(!team.confirms_launch("lobby", Some(2)));
+        team.connection_number = Some(3);
+        team.ready = false;
+        assert!(!team.confirms_launch("lobby", Some(2)));
+        assert!(team.confirms_launch("running", Some(2)));
+        assert!(team.confirms_launch("paused", Some(2)));
+        team.ready = true;
+        assert!(team.confirms_launch("lobby", Some(2)));
+        team.managed = Some(false);
+        assert!(!team.confirms_launch("lobby", Some(2)));
+        team.connected = false;
+        assert!(!team.confirms_launch("running", Some(2)));
+    }
 
     #[tokio::test]
     async fn relay_sends_score_breaks_only_to_subscribers() {

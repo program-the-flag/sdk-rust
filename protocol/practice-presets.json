@@ -1,7 +1,7 @@
 [
   {
     "id": "obstacle-course",
-    "name": "Obstacle Course",
+    "name": "Obstacle Course · solo challenge",
     "mapId": "obstacle_course",
     "description": "Navigate the maze, cross the ice and bring the right flag home.",
     "runners": 1,

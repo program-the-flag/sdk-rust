@@ -29,10 +29,14 @@ pub const MAX_UPDATE_RATE_HZ: u16 = 20;
 pub const MAX_TEAMS: usize = 8;
 /// Per-team roster limit for a standard account.
 pub const STANDARD_MAX_UNITS_PER_TEAM: u32 = 20;
-/// Largest per-team roster supported by the protocol.
+/// Largest hosted roster per team.
 pub const MAX_UNITS_PER_TEAM: u32 = 100;
-/// Largest total roster across all teams in one match.
+/// Largest total roster across all teams in a hosted match.
 pub const MAX_TOTAL_UNITS: usize = 200;
+/// Maximum per team in a browser-hosted Local Practice custom match.
+pub const LOCAL_MAX_UNITS_PER_TEAM: u32 = 200;
+/// Maximum across all teams in a browser-hosted Local Practice custom match.
+pub const LOCAL_MAX_TOTAL_UNITS: usize = 400;
 /// Maximum number of flag bases per team.
 pub const MAX_FLAGS_PER_TEAM: u16 = 4;
 /// Maximum number of configured terrain patches.

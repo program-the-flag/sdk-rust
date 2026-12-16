@@ -113,11 +113,11 @@ enum Tournament {
 
 #[derive(Subcommand)]
 enum BotCommand {
-    /// Create a controller project in an empty directory
+    /// Create a controller project from this SDK checkout in an empty directory
     Init {
         #[arg(long, value_enum)]
         sdk: Sdk,
-        /// SDK export directory (Java/Rust) or packed SDK tarball (Node)
+        /// Override checkout detection with an SDK directory (Java/Rust) or packed .tgz (Node)
         #[arg(long)]
         sdk_path: Option<PathBuf>,
         #[arg(default_value = ".")]
@@ -211,6 +211,7 @@ async fn run(options: Options) -> Result<()> {
         }
         return Ok(());
     }
+    let checkout_controller = options.controller.clone();
     let mut tournament = None;
     let mut hosted = None;
     let command = match options.command {
@@ -291,7 +292,12 @@ async fn run(options: Options) -> Result<()> {
             sdk_path,
             directory,
         } => {
-            let controller = bot::init(sdk, &directory, sdk_path.as_deref())?;
+            let controller = bot::init(
+                sdk,
+                &directory,
+                sdk_path.as_deref(),
+                checkout_controller.as_deref(),
+            )?;
             println!("Edit {}", controller.display());
             if matches!(sdk, Sdk::Node) {
                 println!("Run npm install in {}", directory.display());

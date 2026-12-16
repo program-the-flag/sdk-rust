@@ -129,7 +129,7 @@ impl App {
         let arena = self
             .api
             .create_match(
-                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":{}}),
+                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":{"name":self.settings.current().team}}),
             )
             .await?;
         let id = string(&arena, "matchId")?.to_owned();

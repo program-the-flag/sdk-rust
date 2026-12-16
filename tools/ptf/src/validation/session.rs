@@ -279,11 +279,15 @@ impl Session {
         self.field.inputs(&batch)?;
         let now = Instant::now();
         let hz = self.field.config.max_input_rate_hz;
-        self.tokens = (self.tokens + (now - self.refill).as_secs_f64() * f64::from(hz)).min(2.0);
+        let gap = now - self.refill;
+        self.tokens = (self.tokens + gap.as_secs_f64() * f64::from(hz)).min(2.0);
         self.refill = now;
         if self.tokens < 0.9 {
             return Err(err(format!(
-                "Sending inputs too quickly. Respect maxInputRateHz ({hz} Hz)."
+                "Sending inputs too quickly. Respect maxInputRateHz ({hz} Hz). Last interval {:.2} ms, {:.2} of 2 burst tokens available at tick {}. If the starter is unmodified, retry once and report these timings.",
+                gap.as_secs_f64() * 1000.0,
+                self.tokens,
+                self.tick
             )));
         }
         self.tokens -= 1.0;
@@ -404,6 +408,25 @@ impl Session {
     }
 
     pub async fn finish(&mut self) -> Result<()> {
+        // Race a final input against the official result. Real fixtures may
+        // reject it before the socket closes, even for an advancing team.
+        self.tick += 4;
+        self.frame().await?;
+        if let Ok(command) = timeout(Duration::from_millis(250), self.command()).await {
+            let command = command?;
+            let ClientMessage::UnitInputs(batch) = command.message else {
+                return Err(err("Expected movement before fixture completion."));
+            };
+            self.field.inputs(&batch)?;
+            self.send(ServerMessage::Error(ErrorPayload {
+                code: "match_finished".into(),
+                message: "tournament result is final".into(),
+                related_sequence: Some(command.sequence),
+                recoverable: true,
+                field_path: None,
+            }))
+            .await?;
+        }
         self.peer.socket.close(None).await?;
         Ok(())
     }

@@ -54,6 +54,7 @@ impl Index {
 
 #[derive(Default)]
 pub(crate) struct Decoder {
+    pub(crate) local_practice: bool,
     baseline: Option<(u64, Index)>,
     latest_version: u64,
 }
@@ -85,9 +86,14 @@ impl Decoder {
             "paused" => MatchPhase::Paused,
             _ => return Err(Error::protocol("invalid state phase")),
         };
+        let max_units = if self.local_practice {
+            LOCAL_MAX_TOTAL_UNITS
+        } else {
+            MAX_TOTAL_UNITS
+        };
         if teams.len() > MAX_TEAMS
             || teams.len() != scores.len()
-            || units.len() > MAX_TOTAL_UNITS
+            || units.len() > max_units
             || flags.len() > MAX_TEAMS * MAX_FLAGS_PER_TEAM as usize
             || teams.iter().any(|(_, id, seq)| {
                 id.as_deref().is_some_and(|id| !identifier(id))

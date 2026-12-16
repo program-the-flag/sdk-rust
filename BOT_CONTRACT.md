@@ -4,7 +4,16 @@ In an SDK checkout, use the [game reference](GAME.md) to choose between strategy
 
 SDK checkouts include a starter bot in `bot/`. Open the TUI with `npm run play` (Node), `./gradlew play` (Java), or `cargo run --bin ptf` (Rust). The launcher selects that checkout's controller. Use the following manifest format for custom projects.
 
-Run `ptf bot init --sdk node|java|rust PATH` to start a controller project.
+Create a sibling directory from the matching checkout. Choose one command.
+
+| SDK | Initialize |
+| --- | --- |
+| Node.js | `npm ci` then `npm run play -- bot init --sdk node ../my-bot` |
+| Java | `./gradlew play bot init --sdk java ../my-bot` |
+| Rust | `cargo run --locked --bin ptf -- bot init --sdk rust ../my-bot` |
+
+The launcher finds its own SDK or checks the current directory. Node builds and packs the local SDK. Java and Rust link to the checkout, so keep it in place. For a different SDK location, add `--sdk-path PATH` before the destination. Supply the built npm tarball for Node or the checkout directory for Java and Rust.
+
 Edit its controller, then select its `bot.toml` in the Bots tab. In the Node
 project, run `npm install` once before selecting it. The CLI builds or checks
 the selected controller before it reserves a team or starts practice.

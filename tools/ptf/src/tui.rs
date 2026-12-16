@@ -477,7 +477,14 @@ impl Ui {
             && validation
                 .running
                 .load(std::sync::atomic::Ordering::Relaxed);
-        let form_height = if self.form.is_some() { 5 } else { 0 };
+        let form_height = match &self.form {
+            Some(form) if form.item.fields.is_empty() => {
+                let width = usize::from(frame.area().width.saturating_sub(2).max(1));
+                (5 + form.item.label.chars().count().div_ceil(width).min(5)) as u16
+            }
+            Some(_) => 5,
+            None => 0,
+        };
         let details_height = (self.view.details.len() as u16)
             .min(7)
             .min(frame.area().height.saturating_sub(13 + form_height));
@@ -627,13 +634,22 @@ impl Ui {
                     current.item.fields.len()
                 )
             } else {
-                "Press Enter to confirm or Esc to cancel.".into()
+                let instruction = "Press Enter to confirm or Esc to cancel.";
+                if current.item.fields.is_empty() {
+                    format!("{}\n{instruction}", clean(&current.item.label))
+                } else {
+                    instruction.into()
+                }
             };
             frame.render_widget(
                 Paragraph::new(prompt).wrap(Wrap { trim: false }).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(clean(&current.item.label))
+                        .title(if current.item.fields.is_empty() {
+                            "Confirm".into()
+                        } else {
+                            clean(&current.item.label)
+                        })
                         .border_style(Style::new().fg(Color::Cyan)),
                 ),
                 form,

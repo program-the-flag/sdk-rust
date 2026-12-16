@@ -280,6 +280,11 @@ impl Client {
                                 } =>
                         {
                             session.team_id = welcome.team_id.unwrap_or_default();
+                            // The browser's welcome survives the terminal relay.
+                            session.decoder.local_practice = welcome.role
+                                == SessionRole::Controller
+                                && welcome.connection_id
+                                    == format!("local-bot:{}", session.team_id);
                             session.tick = envelope.tick;
                             if welcome.connection_metrics == Some(true)
                                 && self.join.role == SessionRole::Controller

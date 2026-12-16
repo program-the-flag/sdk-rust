@@ -67,6 +67,18 @@ const CONNECTION_ENV: [&str; 5] = [
     "PTF_TEAM_NAME",
 ];
 
+fn private_environment() -> impl Iterator<Item = &'static str> {
+    CONNECTION_ENV.into_iter().chain([
+        "PTF_LOCAL_INVITE",
+        "PTF_LOCAL_ORIGIN",
+        "PTF_EMAIL",
+        "PTF_PASSWORD",
+        "PTF_EVENT_PASSWORD",
+        "PTF_MATCH_PASSWORD",
+        "PTF_GAME_PASSWORD",
+    ])
+}
+
 impl Bot {
     pub fn runner_hint(&self) -> &'static str {
         match self.launch[0].as_str() {
@@ -172,14 +184,7 @@ impl Bot {
         command.current_dir(&self.cwd).args(&args[1..]);
         // Both subprocesses start without the CLI's sign-in and private game
         // credentials. Only start() adds the selected connection back.
-        for key in CONNECTION_ENV.into_iter().chain([
-            "PTF_LOCAL_INVITE",
-            "PTF_LOCAL_ORIGIN",
-            "PTF_EMAIL",
-            "PTF_PASSWORD",
-            "PTF_EVENT_PASSWORD",
-            "PTF_MATCH_PASSWORD",
-        ]) {
+        for key in private_environment() {
             command.env_remove(key);
         }
         command
@@ -378,8 +383,15 @@ impl Process {
     }
 
     pub async fn stop(mut self) {
+        let _ = self.stop_and_wait().await;
+    }
+
+    pub async fn stop_and_wait(&mut self) -> Result<()> {
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.wait()).await;
+        tokio::time::timeout(Duration::from_secs(2), self.wait())
+            .await
+            .map_err(|_| err("Timed out stopping the previous bot process"))??;
+        Ok(())
     }
 }
 
@@ -436,15 +448,126 @@ async fn drain(
     }
 }
 
-pub fn init(sdk: Sdk, path: &Path, sdk_path: Option<&Path>) -> Result<PathBuf> {
-    let sdk_path = sdk_path.map(Path::canonicalize).transpose()?;
+// Resolve only a checkout the caller selected, never an arbitrary parent or a
+// similarly named directory elsewhere on the machine.
+fn sdk_root(sdk: Sdk, root: &Path) -> Option<PathBuf> {
+    let path = if matches!(sdk, Sdk::Rust) && root.join("sdk/rust/Cargo.toml").is_file() {
+        root.join("sdk/rust")
+    } else {
+        root.to_owned()
+    };
+    let valid = match sdk {
+        Sdk::Node => {
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(path.join("package.json")).ok()?).ok()?;
+            metadata["name"] == "@program-the-flag/node-sdk" && path.join("src/runner.ts").is_file()
+        }
+        Sdk::Java => {
+            path.join("settings.gradle.kts").is_file()
+                && path.join("build.gradle.kts").is_file()
+                && path
+                    .join("src/main/java/game/programtheflag/BotRunner.java")
+                    .is_file()
+        }
+        Sdk::Rust => {
+            path.join("src/runner.rs").is_file()
+                && toml::from_str::<toml::Value>(&fs::read_to_string(path.join("Cargo.toml")).ok()?)
+                    .ok()?
+                    .get("package")?
+                    .get("name")?
+                    .as_str()?
+                    == "program-the-flag-sdk"
+        }
+    };
+    valid.then_some(path)
+}
+
+fn pack_node(root: &Path, destination: &Path) -> Result<PathBuf> {
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let command = || {
+        let mut cmd = std::process::Command::new(npm);
+        cmd.current_dir(root);
+        for key in private_environment() {
+            cmd.env_remove(key);
+        }
+        cmd
+    };
+    if !command().args(["run", "build"]).status()?.success() {
+        return Err(err(
+            "Build failed. Run npm ci in the Node.js SDK checkout and retry.",
+        ));
+    }
+    let output = command()
+        .args(["pack", "--ignore-scripts", "--json", "--pack-destination"])
+        .arg(destination)
+        .output()?;
+    if !output.status.success() {
+        return Err(err(
+            "Could not pack the Node.js SDK. Check npm pack in the checkout.",
+        ));
+    }
+    let packages: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let name = packages[0]["filename"]
+        .as_str()
+        .ok_or("npm pack did not return a filename")?;
+    if Path::new(name).file_name() != Some(OsStr::new(name)) || !name.ends_with(".tgz") {
+        return Err(err("Unexpected npm pack filename"));
+    }
+    Ok(destination.join(name))
+}
+
+pub fn init(
+    sdk: Sdk,
+    path: &Path,
+    sdk_path: Option<&Path>,
+    controller: Option<&Path>,
+) -> Result<PathBuf> {
+    if path.exists() && (!path.is_dir() || fs::read_dir(path)?.next().is_some()) {
+        return Err(err("Choose an empty directory for the bot template"));
+    }
+    let hint = match sdk {
+        Sdk::Node => {
+            "Run git clone https://github.com/program-the-flag/sdk-node.git, cd sdk-node, npm ci, then npm run play -- bot init --sdk node ../my-bot. Or pass --sdk-path with the built npm tarball."
+        }
+        Sdk::Java => {
+            "With JDK 21 and Gradle on PATH, run git clone https://github.com/program-the-flag/sdk-java.git, cd sdk-java, then ./gradlew play bot init --sdk java --sdk-path . ../my-bot."
+        }
+        Sdk::Rust => {
+            "Run git clone https://github.com/program-the-flag/sdk-rust.git, cd sdk-rust, then cargo run --locked --bin ptf -- bot init --sdk rust --sdk-path . ../my-bot."
+        }
+    };
+    let cwd = std::env::current_dir()?;
+    let resolved = match sdk_path {
+        Some(file) if matches!(sdk, Sdk::Node) => {
+            (file.is_file() && file.extension() == Some(OsStr::new("tgz"))).then(|| file.to_owned())
+        }
+        Some(root) => sdk_root(sdk, root),
+        None => controller
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(|root| sdk_root(sdk, root))
+            .or_else(|| sdk_root(sdk, &cwd)),
+    };
+    let sdk_path = resolved
+        .ok_or_else(|| err(format!("Matching SDK not found. {hint}")))?
+        .canonicalize()?;
     let mut files = Vec::<(&str, String)>::new();
     let (controller, build, launch) = match sdk {
         Sdk::Node => {
-            let dependency = sdk_path
-                .as_ref()
-                .map(|path| format!("file:{}", path.display()))
-                .unwrap_or_else(|| "0.1.0".into());
+            let dependency = if sdk_path.is_dir() {
+                let scratch = tempfile::tempdir()?;
+                let tarball = pack_node(&sdk_path, scratch.path())?;
+                fs::create_dir_all(path)?;
+                let target = path.join("sdk.tgz");
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(target)?;
+                std::io::copy(&mut fs::File::open(tarball)?, &mut file)?;
+                "file:./sdk.tgz".into()
+            } else {
+                format!("file:{}", sdk_path.display())
+            };
             files.push((
                 "package.json",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -464,13 +587,10 @@ pub fn init(sdk: Sdk, path: &Path, sdk_path: Option<&Path>) -> Result<PathBuf> {
             )
         }
         Sdk::Java => {
-            let settings = match sdk_path {
-                Some(path) => format!(
-                    "rootProject.name = \"ptf-bot\"\nincludeBuild({})\n",
-                    kotlin_path(&path)?
-                ),
-                None => "rootProject.name = \"ptf-bot\"\n".into(),
-            };
+            let settings = format!(
+                "rootProject.name = \"ptf-bot\"\nincludeBuild({})\n",
+                kotlin_path(&sdk_path)?
+            );
             files.push(("settings.gradle.kts", settings));
             files.push((
                 "build.gradle.kts",
@@ -497,19 +617,10 @@ pub fn init(sdk: Sdk, path: &Path, sdk_path: Option<&Path>) -> Result<PathBuf> {
         }
         Sdk::Rust => {
             let mut manifest = "[workspace]\n\n[package]\nname = \"ptf-bot\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }\n".to_owned();
-            if let Some(path) = &sdk_path {
-                let path = if path.join("sdk/rust/Cargo.toml").is_file() {
-                    path.join("sdk/rust")
-                } else {
-                    path.clone()
-                };
-                manifest.push_str(&format!(
-                    "program-the-flag-sdk = {{ path = {} }}\n",
-                    toml::Value::String(path.to_string_lossy().into_owned())
-                ));
-            } else {
-                manifest.push_str("program-the-flag-sdk = \"0.1.0\"\n");
-            }
+            manifest.push_str(&format!(
+                "program-the-flag-sdk = {{ path = {} }}\n",
+                toml::Value::String(sdk_path.to_string_lossy().into_owned())
+            ));
             files.push(("Cargo.toml", manifest));
             files.push((
                 "src/main.rs",
@@ -540,9 +651,6 @@ pub fn init(sdk: Sdk, path: &Path, sdk_path: Option<&Path>) -> Result<PathBuf> {
         ".gitignore",
         "/node_modules/\n/.gradle/\n/build/\n/target/\n".into(),
     ));
-    if path.exists() && (!path.is_dir() || fs::read_dir(path)?.next().is_some()) {
-        return Err(err("Choose an empty directory for the bot template"));
-    }
     fs::create_dir_all(path)?;
     for (name, content) in files {
         let file = path.join(name);
@@ -577,10 +685,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_sdk_does_not_create_project() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("new");
+        for sdk in [Sdk::Node, Sdk::Java, Sdk::Rust] {
+            let problem = init(sdk, &path, Some(scratch.path()), None).unwrap_err();
+            assert!(problem.to_string().contains("git clone"));
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn generated_manifest_resolves_from_another_directory() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().join("my bot");
-        assert_eq!(init(Sdk::Rust, &path, None)?, path.join("src/main.rs"));
+        assert_eq!(
+            init(Sdk::Rust, &path, Some(Path::new("../../sdk/rust")), None)?,
+            path.join("src/main.rs")
+        );
         let manifest = Bot::load(&path.join("bot.toml"))?;
         let command = manifest.command(&manifest.launch);
         assert!(Path::new(command.as_std().get_program()).starts_with(path.canonicalize()?));
@@ -588,7 +711,7 @@ mod tests {
             command.as_std().get_current_dir(),
             Some(path.canonicalize()?.as_path())
         );
-        assert!(init(Sdk::Rust, &path, None).is_err());
+        assert!(init(Sdk::Rust, &path, Some(Path::new("../../sdk/rust")), None).is_err());
         Ok(())
     }
 

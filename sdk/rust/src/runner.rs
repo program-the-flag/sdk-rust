@@ -265,6 +265,12 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                     }
                     last_tick = Some(event.tick);
                 }
+                // The next connection will resolve the next fixture using the same key.
+                ServerMessage::Error(error)
+                    if tournament && error.recoverable && error.code == "match_finished" =>
+                {
+                    break;
+                }
                 // A running-state input may reach the server after a reset.
                 ServerMessage::Error(error)
                     if error.recoverable && error.code == "invalid_phase" => {}

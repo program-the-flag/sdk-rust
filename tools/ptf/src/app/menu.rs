@@ -149,13 +149,23 @@ impl App {
                     items.push(Item::new("Check build only", Action::CheckBot));
                 } else {
                     details.push(
-                        "Create a controller with ptf bot init --sdk node|java|rust <directory>."
+                        "From the matching SDK checkout, run ptf bot init --sdk node|java|rust ../my-bot."
                             .into(),
                     );
                 }
                 items.push(
-                    Item::new("Select a trusted local bot manifest", Action::SelectBot)
-                        .fields([field("Path to bot.toml", "")]),
+                    Item::new(
+                        "Select a trusted starter controller or bot.toml",
+                        Action::SelectBot,
+                    )
+                    .fields([field(
+                        "Path to starter controller or bot.toml",
+                        self.manifest()
+                            .ok()
+                            .and_then(|path| path.canonicalize().ok())
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                    )]),
                 );
                 self.bot_items(items);
             }
@@ -302,7 +312,11 @@ impl App {
                 let maps = self.api.practice_maps().await?;
                 for map in entries(&maps) {
                     let id = string(map, "id")?.to_owned();
-                    let name = string(map, "name")?.to_owned();
+                    let name = if id == "obstacle_course" {
+                        "Obstacle Course · team field".into()
+                    } else {
+                        string(map, "name")?.to_owned()
+                    };
                     items.push(Item::new(
                         name.clone(),
                         Action::Open(Page::PracticeSetup(PracticeField::Builtin { id, name })),
@@ -452,12 +466,23 @@ impl App {
                         "Play against CPU - Advanced",
                         Action::QuickPlay(ControllerType::CpuAdvanced),
                     ));
+                }
+                let selected = match &self.page {
+                    Page::Lobby(id) => Some(id.as_str()),
+                    _ => None,
+                };
+                if selected.is_none_or(|id| self.host.as_ref().is_some_and(|host| host.id == id)) {
                     self.host_items(false, items);
+                }
+                {
                     let arenas = self.api.owned_arenas().await?;
                     for arena in entries(&arenas)
                         .filter(|arena| arena["kind"] == "match" && arena["tournament"] != true)
                     {
                         let id = string(arena, "arenaId")?.to_owned();
+                        if selected.is_some_and(|target| target != id) {
+                            continue;
+                        }
                         let label = self
                             .names
                             .get(&id)
@@ -540,7 +565,7 @@ impl App {
                             format!("Join match{opponent} · {id}{lock}"),
                             Action::Join(id.clone()),
                         );
-                        join.fields.push(field("Team name (optional)", ""));
+                        join.fields.push(team());
                         if private {
                             join.fields.push(secret("Match password"));
                         }
@@ -566,17 +591,22 @@ impl App {
                     },
                     Action::ListEvents(!archived, 0),
                 ));
-                items.push(Item::new("Host a tournament", Action::CreateEvent).fields([
-                    field("Tournament title", "My tournament"),
-                    field("Visibility (public/private)", "public"),
-                    field(
-                        "Four stage names, separated by commas",
-                        "Groups, Playoffs, Semifinal, Final",
-                    ),
-                    field("Stage advancement (auto/manual)", "auto"),
-                    field("Tournament request JSON path (optional)", ""),
-                    secret("Private password"),
-                ]));
+                items.push(
+                    Item::new("Host a tournament · Guided setup", Action::CreateEvent).fields([
+                        field("Tournament title", "My tournament"),
+                        field("Visibility (public/private)", "public"),
+                        field(
+                            "Four stage names, separated by commas",
+                            "Groups, Playoffs, Semifinal, Final",
+                        ),
+                        field("Stage advancement (auto/manual)", "auto"),
+                        secret("Private password"),
+                    ]),
+                );
+                items.push(
+                    Item::new("Host a tournament · Load request JSON", Action::LoadEvent)
+                        .fields([field("Tournament request JSON path", "")]),
+                );
                 if let Ok(event) = self.api.owned_tournament().await
                     && let Some(id) = event["id"].as_str()
                 {

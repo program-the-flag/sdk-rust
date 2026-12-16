@@ -224,6 +224,8 @@ pub enum Action {
     EventWatch(String, usize, usize, String),
     EventReplay(String, usize, usize),
     CreateEvent,
+    LoadEvent,
+    ConfirmEvent,
     ManageEvent(String, EventCommand),
     Quit,
 }
@@ -364,6 +366,7 @@ pub struct App {
     advanced_practice: bool,
     pending: Option<Item>,
     after_selection: Option<Item>,
+    imported_event: Option<Zeroizing<String>>,
     prompt: Option<Item>,
     pub journal: Journal,
     pub validation: crate::validation::Report,
@@ -392,6 +395,7 @@ struct Host {
 
 struct ActiveBot {
     process: Option<Process>,
+    checked_disconnect: bool,
     manifest: std::path::PathBuf,
     connection: Connection,
     target: Target,
@@ -428,6 +432,7 @@ impl App {
             advanced_practice: false,
             pending: None,
             after_selection: None,
+            imported_event: None,
             prompt: None,
             page: Page::Main,
             host: None,
@@ -537,6 +542,7 @@ impl App {
     }
 
     pub fn cancel_form(&mut self) {
+        self.imported_event = None;
         self.pending = None;
         self.after_selection = None;
     }
@@ -581,6 +587,18 @@ impl App {
             self.page = Page::Bots;
             self.after_selection = Some(item);
             return Ok("Select your bot to continue".into());
+        } else if let Action::QuickPlay(opponent) = item.action {
+            self.prompt = Some(
+                Item::new(
+                    format!(
+                        "Public match · {} · Team {}",
+                        item.label,
+                        self.settings.current().team
+                    ),
+                    Action::QuickPlay(opponent),
+                )
+                .confirm(),
+            );
         } else if item.confirm || !item.fields.is_empty() {
             self.prompt = Some(item);
         } else {
@@ -621,7 +639,7 @@ impl App {
         self.starter
             .as_deref()
             .or(self.settings.current().bot.as_deref())
-            .ok_or_else(|| err("Select a bot manifest on the Bots tab"))
+            .ok_or_else(|| err("Select a starter controller or bot.toml on the Bots tab"))
     }
 
     fn ensure_bot_stopped(&self) -> Result<()> {
@@ -691,6 +709,7 @@ impl App {
         let timeout = if bot.runner_status { 15 } else { 3 };
         self.active = Some(ActiveBot {
             process: Some(process),
+            checked_disconnect: false,
             manifest,
             connection,
             target,
@@ -791,6 +810,18 @@ impl App {
         };
         let runner = self.journal.status();
         let exited = process.exited()?;
+        if let Target::Practice(id) = &bot.target {
+            let disconnected = runner.as_deref() == Some("disconnected");
+            if ((disconnected && !bot.checked_disconnect) || exited.is_some())
+                && crate::hosted::practice_gone(&self.api, id).await
+            {
+                self.stop().await;
+                self.active = None;
+                self.watch_url = None;
+                return Ok(Some("Practice ended".into()));
+            }
+            bot.checked_disconnect = disconnected;
+        }
         if let Some(deadline) = bot.launch_deadline {
             if runner.as_deref() == Some("ready")
                 || (!bot.structured && deadline <= Instant::now() && exited.is_none())
@@ -933,7 +964,7 @@ impl App {
             }
             Action::LocalStop(team) => {
                 if let Some(local) = &mut self.local {
-                    local.stop(&team);
+                    local.stop(&team).await?;
                 }
             }
             Action::LocalWatch => {
@@ -1144,7 +1175,10 @@ impl App {
             }
             Action::Join(id) => {
                 let (bot, manifest) = self.prepared(cancel).await?;
-                let team_name = get(0).trim();
+                let team_name = match get(0).trim() {
+                    "" => &self.settings.current().team,
+                    name => name,
+                };
                 let password = (!get(1).is_empty()).then(|| get(1));
                 let grant = self.api.join_match(&id, Some(team_name), password).await?;
                 let claim = string(&grant, "claimId")?.to_owned();
@@ -1337,8 +1371,16 @@ impl App {
                 )?)?;
                 return Ok("Opened fixture replay".into());
             }
-            Action::CreateEvent => {
-                let payload = if get(4).is_empty() {
+            Action::LoadEvent => {
+                self.imported_event = None;
+                let raw = Zeroizing::new(fs::read_to_string(get(0))?);
+                let payload: Value = serde_json::from_str(&raw)?;
+                let summary = event_summary(&payload)?;
+                self.imported_event = Some(raw);
+                self.prompt = Some(Item::new(summary, Action::ConfirmEvent).confirm());
+            }
+            Action::CreateEvent | Action::ConfirmEvent => {
+                let payload = if matches!(action, Action::CreateEvent) {
                     let stages: Vec<Value> = get(2)
                         .split(',')
                         .map(str::trim)
@@ -1350,9 +1392,13 @@ impl App {
                         "auto" | "" => false,
                         _ => return Err(err("Advancement must be auto or manual")),
                     };
-                    json!({"access":access(get(1), get(5))?, "event":{"title":get(0).trim(),"stages":stages,"manualAdvancement":manual}})
+                    json!({"access":access(get(1), get(4))?, "event":{"title":get(0).trim(),"stages":stages,"manualAdvancement":manual}})
                 } else {
-                    read_json(get(4))?
+                    let request = self
+                        .imported_event
+                        .take()
+                        .ok_or("Load the tournament request again")?;
+                    serde_json::from_str(&request)?
                 };
                 let event = self.api.create_tournament(&payload).await?;
                 self.page = Page::Tournament(string(&event, "id")?.into());
@@ -1575,6 +1621,40 @@ impl Host {
     }
 }
 
+fn event_summary(payload: &Value) -> Result<String> {
+    let event = &payload["event"];
+    let title = string(event, "title")?.trim();
+    if title.is_empty()
+        || title.chars().any(char::is_control)
+        || !event["stages"].as_array().is_some_and(|stages| {
+            stages.len() == 4
+                && stages
+                    .iter()
+                    .all(|s| s["name"].as_str().is_some_and(|n| !n.trim().is_empty()))
+        })
+    {
+        return Err(err("Expected a title and four named tournament stages"));
+    }
+    let settings = &payload["access"];
+    let visibility = string(settings, "visibility")?;
+    if !matches!(visibility, "public" | "private") {
+        return Err(err("Expected public or private visibility"));
+    }
+    let password = match settings.get("password") {
+        None | Some(Value::Null) => "",
+        Some(value) => value.as_str().ok_or("Expected a password string")?,
+    };
+    access(visibility, password)?;
+    let mode = match event.get("manualAdvancement") {
+        Some(Value::Bool(true)) => "manual",
+        None | Some(Value::Bool(false)) => "automatic",
+        _ => return Err(err("Expected true or false for manualAdvancement")),
+    };
+    Ok(format!(
+        "Create {visibility} tournament · {mode} advancement · {title}"
+    ))
+}
+
 fn read_json(path: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -1598,11 +1678,11 @@ fn entries(value: &Value) -> std::slice::Iter<'_, Value> {
 fn access(visibility: &str, password: &str) -> Result<Value> {
     match visibility.trim() {
         "" | "public" if password.is_empty() => Ok(json!({"visibility":"public"})),
-        "private" if !password.is_empty() => {
+        "private" if (8..=256).contains(&password.len()) && !password.trim().is_empty() => {
             Ok(json!({"visibility":"private","password":password}))
         }
         "public" | "" => Err(err("Use private visibility with a password")),
-        "private" => Err(err("Choose a password for the private game")),
+        "private" => Err(err("Enter a private password between 8 and 256 bytes")),
         _ => Err(err("Visibility must be public or private")),
     }
 }
@@ -1734,6 +1814,7 @@ mod menu_tests {
             team_name: "Test".into(),
         };
         app.active = Some(ActiveBot {
+            checked_disconnect: false,
             process: None,
             manifest: "unchanged.toml".into(),
             connection: grant,
@@ -1780,7 +1861,7 @@ mod menu_tests {
             [
                 "Local Practice",
                 "Set up Online Practice",
-                "Obstacle Course",
+                "Obstacle Course · solo challenge",
                 "1v1"
             ]
         );
@@ -1929,6 +2010,50 @@ mod menu_tests {
             .await
             .unwrap();
         assert!(app.after_selection.is_none());
+    }
+
+    #[test]
+    fn tournament_import_previews_access_without_disclosing_password() {
+        let mut payload = json!({"access":{"visibility":"private","password":"hidden-example"},
+            "event":{"title":"Cup","manualAdvancement":true,"stages":[{"name":"G"},{"name":"Q"},{"name":"S"},{"name":"F"}]}});
+        assert_eq!(
+            event_summary(&payload).unwrap(),
+            "Create private tournament · manual advancement · Cup"
+        );
+        payload["access"]["password"] = json!("short");
+        assert!(event_summary(&payload).is_err());
+        payload["access"]["visibility"] = json!("public");
+        assert!(event_summary(&payload).is_err());
+        payload["access"]["password"] = Value::Null;
+        assert!(event_summary(&payload).unwrap().contains("public"));
+        payload["event"]["stages"] = json!([]);
+        assert!(event_summary(&payload).is_err());
+    }
+
+    #[tokio::test]
+    async fn cpu_match_confirmation_precedes_creation_for_both_opponents() {
+        let mut app = App::with_settings(
+            Journal::default(),
+            Some("bot/controller.rs".into()),
+            Settings::default(),
+        )
+        .unwrap();
+        app.settings.current_mut().team = "Study side".into();
+        app.signed_in = true;
+        let (_tx, mut cancel) = watch::channel(false);
+        for cpu in [ControllerType::Cpu, ControllerType::CpuAdvanced] {
+            app.select(Item::new("CPU", Action::QuickPlay(cpu)), &mut cancel)
+                .await
+                .unwrap();
+            let prompt = app.prompt.take().unwrap();
+            assert!(
+                prompt.confirm
+                    && prompt.label.contains("Public match")
+                    && prompt.label.contains("Study side")
+            );
+            app.cancel_form();
+            assert!(app.active.is_none());
+        }
     }
 
     #[tokio::test]
