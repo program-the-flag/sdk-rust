@@ -150,15 +150,18 @@ async fn main() {
 
 async fn run(options: Options) -> Result<()> {
     if let Some(Command::Local(local)) = options.command {
-        if local.preset.is_none()
+        if !local.default_match
+            && local.preset.is_none()
             && local.bot.is_empty()
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
         {
             return tui::run_with_local(options.controller, Some(local)).await;
         }
-        let starter = if let Some(id) = &local.preset {
+        if let Some(id) = &local.preset {
             exercise(id, local.advanced)?;
+        }
+        let starter = if local.default_match || local.preset.is_some() {
             Some(selected_controller(options.controller)?)
         } else {
             None
@@ -172,6 +175,15 @@ async fn run(options: Options) -> Result<()> {
         let work = async {
             let journal = Journal::default();
             if let Some(path) = starter {
+                if local.default_match {
+                    println!(
+                        "Opening Local Practice. Allow local network access in the browser if asked."
+                    );
+                    println!(
+                        "Starting {} against the CPU. Close the match tab to stop.",
+                        path.display()
+                    );
+                }
                 game.launch_player(&path, &mut cancel, &journal).await?;
             } else {
                 game.wait_lobby().await?;
@@ -412,6 +424,10 @@ mod tests {
     #[test]
     fn sdk_commands_require_the_right_mode_and_arguments() {
         for args in [
+            "local",
+            "local --default",
+            "local --default --origin http://localhost:3000",
+            "local --preset 1v1 --advanced",
             "practice",
             "practice list",
             "practice --preset 1v1",
@@ -425,6 +441,11 @@ mod tests {
             Options::try_parse_from(std::iter::once("ptf").chain(args.split_whitespace())).unwrap();
         }
         for args in [
+            "local --default --preset 1v1",
+            "local --default --attach https://example.com",
+            "local --default --config match.json",
+            "local --default --bot red=bot.toml",
+            "local --default --advanced",
             "practice list --advanced",
             "match join ab123456 --advanced",
             "practice host",

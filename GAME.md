@@ -50,6 +50,7 @@ Each decision combines a live **snapshot** (`state`) with your assignment, simul
 | Configuration | `context.config` | `context.config()` | `context.config.as_ref()` |
 | Live units | `state.units` | `state.units()` | `state.units` |
 | Unit identity | `u.id`, `u.teamId`, `u.archetypeId` | `u.id()`, `u.teamId()`, `u.archetypeId()` | `u.id`, `u.team_id`, `u.archetype_id` |
+| Period clock | `state.clock` | `state.clock()` | `state.clock` |
 | Flags and scores | `state.flags`, `state.scores` | `state.flags()`, `state.scores()` | `state.flags`, `state.scores` |
 | Territory for a configured team | `team.territory` | `team.path("territory")` | `team.territory` |
 | Patches and unit classes | `config.terrain`, `config.roster` | `config.path("terrain")`, `config.path("roster")` | `config.terrain`, `config.roster` |
@@ -111,13 +112,24 @@ Find flags whose team ID differs from yours. The flag's team ID identifies its *
 | Flag carrier | `f.carrierUnitId` | `f.carrierUnitId()` | `f.carrier_unit_id` |
 | Available at base | `f.atBase` | `f.atBase()` | `f.at_base` |
 | Already scored | `f.captured` | `f.captured()` | `f.captured` |
+| Pickup total | `s.flagPickups` | `s.flagPickups()` | `s.flag_pickups` |
 | Score entry | `s.teamId`, `s.score` | `s.teamId()`, `s.score()` | `s.team_id`, `s.score` |
 
-- A free, empty-handed unit in the owner's territory picks up an available flag automatically within its own radius plus 0.8 field units of the base. One unit can carry one flag. A missing carrier alone does not mean the flag is available. Check `atBase` and `captured`.
+- A free, empty-handed unit picks up an enemy flag automatically within its own radius plus 0.8 field units of the flag. In regulation the unit must be in the owner's territory. Look for an uncaptured flag with no carrier. A drifting flag can be available while `atBase` is false.
 - Once carrying, steer into your own territory. You can score even if your own flag is away. The roster's `flagSpeedMultiplier` (Rust `flag_speed_multiplier`) scales top speed while carrying, by default to 99%, in addition to terrain effects. A tag or hazard returns the flag to its base without a capture.
 - Each capture normally awards one point. A captured flag stays out of play until the field resets. When **all flags of any one owner** have been captured, the round ends for everyone. Merely picking up the last flag does not end it.
 - In two-team play outside solo Practice, jailing every opposing unit simultaneously earns one point and ends the round. Hazards count. Captures by the same scoring team on that tick add no extra points. Both teams can score on one tick.
 - To detect a change, compare `scores` to saved totals keyed by team ID, then replace the saved totals. A score delta alone cannot identify the cause or the placement window. For that window use the [score-break subscription](#score-break-examples).
+
+## Overtime
+
+Normal matches have five minutes of regulation by default. Hosts can choose 1–118 minutes or set the limit to zero for untimed play. Practice is untimed. If first place is tied at the buzzer, **all teams** keep playing for up to 90 seconds. The first team alone in the lead after a scoring tick wins.
+
+Loose flags drift along random paths. On a field with a route to an opponent, each flag has about a 50% chance of reaching opposing territory within a minute of uninterrupted drift. Follow its current position. You can steal an enemy flag anywhere, even at home. The defender exclusion circle stays at the original base. A tag or hazard sends the flag back there to drift again.
+
+Ending a match early uses score alone. If the lead is still tied at 90 seconds, compare successful flag pickups by the tied leaders across the entire match. Repeat steals count, even if the carrier never scores. A remaining tie is a draw in a normal match. In tournaments, each team still tied has an equal chance to win.
+
+While play continues the phase stays `running`. Read `state.clock?.overtime` and `state.clock?.secondsRemaining` in Node.js. In Java, check `state.clock() != null` before calling `overtime()` or `secondsRemaining()` on it. In Rust, `state.clock` is an `Option<MatchClock>` with `overtime` and `seconds_remaining`. The clock counts down the current period and freezes on pause. An untimed match has no clock. If you steal a flag in your own territory, stay home through the next scoring tick.
 
 ## Tagging and jail
 
@@ -148,6 +160,8 @@ Return a `ConfigureTeamPayload` from `setup`. Set optional names and a list of u
 Omit a field to retain its existing override (Java `null`, Rust `None`). Angles must be finite radians. The whole unit disk must fit in your territory and the field, clear of walls, your jail, your flag zones and other starting disks. Its center must be off hazardous terrain. The game places units without position overrides in available slots. Leave the formation unchanged if unsure of clearance.
 
 Changing lobby setup clears readiness. The runner waits for the setup acknowledgement before signaling ready. Official tournaments keep the registered team name. **Obstacle Course** fixes both spawn and heading and ignores overrides.
+
+Team names are unique within a match. If your bot requests another team's name, the server rejects the whole setup with `team_name_taken` and keeps your previous setup. Choose a different name or omit it to keep the assigned one. Repeating your own setup after a disconnect is safe.
 
 ### Can I change team positions after a flag is captured?
 
@@ -238,7 +252,7 @@ The runner calls `inputs` only on eligible running snapshots. A pause suspends c
 
 ### How do I connect to subsequent tournament matches?
 
-**Run one join command from the SDK root and keep it running.** Replace `TOURNAMENT_ID` with the event ID. Sign in with the entrant's account. The command registers a team if needed while registration is open, or resumes the existing team.
+**Run one join command from the SDK root and keep it running.** Replace `TOURNAMENT_ID` with the event ID. Sign in with the entrant's account. To register a new team, append `--team "Night Owls"` or use the name saved in your profile. The command resumes an existing team with its registered name.
 
 | SDK | Join or resume |
 | --- | --- |
@@ -258,7 +272,7 @@ Register or resume → follow with the same tournament key → waiting
 
 - The runner reuses the tournament controller URL, team ID and key. It waits and retries on HTTP 409 or 503, and stops on 410. A rejected credential (401) needs attention. A socket closing between fixtures is normal. You do not need a match reservation for each game.
 - Treat each fresh lobby, including a replacement, as a new setup. **Your side can change** even when your team ID stays the same. Re-read territory, flag bases, roster, unit IDs, terrain, tick rate and input limit. The runner updates its pacing. A reconnect directly into play can skip the lobby.
-- In groups, a win earns 3 standings points, a draw 1 and a loss 0. Qualification depends on group standings. In knockout play a loss eliminates the team. A tie goes to overtime. A decisive lead then wins, and a remaining tie goes to the higher playoff seed. The winner of the final is champion.
+- In groups, a win earns 3 standings points and a loss earns 0. Qualification depends on group standings. Every stage uses the same [overtime rules](#overtime). The winner of the final is champion.
 - If you close the terminal, rerun the same command with the same server and account. The CLI reuses the key in the OS credential store. If using `--credential-file`, pass the same private file on both launches. For an already issued key, supply it privately through `PTF_CREDENTIAL` and add `--supplied`. Use `--replace` only to revoke a lost key and disconnect its old controller. Never log or commit keys.
 
 See [terminal recovery and private invitations](PLAYER_GUIDE.md#enter-or-resume-from-a-terminal) and [manual connection alternatives](PLAYER_GUIDE.md#host-and-enter-tournaments). For a custom account client, use `participation` to poll progress or `runTournament` (Rust `run_tournament`) to follow automatically. Check the key issuance rules there before switching clients.

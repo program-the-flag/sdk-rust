@@ -37,6 +37,7 @@ pub enum PracticeField {
         id: String,
         stage: usize,
         side: usize,
+        placement_size: Option<u64>,
         name: String,
     },
 }
@@ -75,7 +76,19 @@ impl PracticeField {
             Self::Builtin { id, .. } => json!({ "mapId": id }),
             Self::Tournament {
                 id, stage, side, ..
-            } => json!({ "preset": { "tournamentId": id, "stage": stage, "side": side } }),
+            } => {
+                let mut preset = json!({"tournamentId":id,"stage":stage,"side":side});
+                if matches!(
+                    self,
+                    Self::Tournament {
+                        placement_size: Some(_),
+                        ..
+                    }
+                ) {
+                    preset["placement"] = json!(true);
+                }
+                json!({"preset":preset})
+            }
         }
     }
 }
@@ -307,6 +320,27 @@ pub struct Item {
 }
 
 impl Item {
+    fn retry_team_name(&mut self, error: &PlayerError, name: &str) -> Option<&'static str> {
+        let PlayerError::Api { code, .. } = error else {
+            return None;
+        };
+        let notice = match (&self.action, code.as_str()) {
+            (Action::Join(_), "team_name_taken") => {
+                "Name taken in this match. Choose another or press Ctrl+U for automatic."
+            }
+            (Action::Register(_), "team_name_taken") => {
+                "Name taken in this tournament. Choose another name."
+            }
+            (Action::Register(_), "invalid_team_name") => {
+                "Enter a tournament team name of 1–128 bytes."
+            }
+            _ => return None,
+        };
+        // Keep the original form, including the lobby ID, without retaining its password.
+        self.fields.first_mut()?.default = name.into();
+        Some(notice)
+    }
+
     pub fn auth(signup: bool, email: &str) -> Self {
         let mut item = Self::new(
             if signup {
@@ -378,8 +412,13 @@ pub struct App {
     event_credentials: HashMap<String, Zeroizing<String>>,
     event_page: (bool, usize),
     events: HashMap<String, tournament::Snapshot>,
-    watch_url: Option<String>,
+    watch_url: Option<WatchLink>,
     names: HashMap<String, String>,
+}
+
+struct WatchLink {
+    arena_id: String,
+    url: String,
 }
 
 struct Host {
@@ -389,8 +428,7 @@ struct Host {
     practice: bool,
     phase: Option<MatchPhase>,
     ready: String,
-    duration: Option<Duration>,
-    deadline: Option<Instant>,
+    clock: String,
 }
 
 struct ActiveBot {
@@ -410,6 +448,15 @@ enum Target {
     Match { id: String, claim: String },
     Practice(String),
     Tournament(String),
+}
+
+impl Target {
+    fn match_id(&self) -> Option<&str> {
+        match self {
+            Self::Match { id, .. } | Self::QuickMatch(id) => Some(id),
+            Self::Practice(_) | Self::Tournament(_) => None,
+        }
+    }
 }
 
 impl App {
@@ -593,7 +640,11 @@ impl App {
                     format!(
                         "Public match · {} · Team {}",
                         item.label,
-                        self.settings.current().team
+                        self.settings
+                            .current()
+                            .team
+                            .as_deref()
+                            .unwrap_or("assigned automatically")
                     ),
                     Action::QuickPlay(opponent),
                 )
@@ -609,15 +660,20 @@ impl App {
 
     pub async fn submit(
         &mut self,
-        action: Action,
+        mut item: Item,
         answers: &[Zeroizing<String>],
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<String> {
-        let auth = matches!(action, Action::Login(_));
-        let signup = matches!(action, Action::Login(true));
-        let selecting = matches!(action, Action::SelectBot);
-        let result = self.perform(action, answers, cancel).await;
-        if auth {
+        let result = self.perform(item.action.clone(), answers, cancel).await;
+        if let Err(error) = &result
+            && let Some(error) = error.downcast_ref::<PlayerError>()
+            && let Some(name) = answers.first()
+            && let Some(notice) = item.retry_team_name(error, name)
+        {
+            self.prompt = Some(item);
+            return Ok(notice.into());
+        }
+        if let Action::Login(signup) = item.action {
             if result.is_err() && !self.signed_in {
                 self.prompt = Some(self.auth_item(signup));
             } else if result.is_ok()
@@ -626,7 +682,7 @@ impl App {
                 self.select(item, cancel).await?;
             }
         }
-        if selecting
+        if matches!(item.action, Action::SelectBot)
             && result.is_ok()
             && let Some(item) = self.after_selection.take()
         {
@@ -748,13 +804,7 @@ impl App {
         Ok(())
     }
 
-    async fn attach(
-        &mut self,
-        arena: &Value,
-        id: String,
-        practice: bool,
-        duration: Option<Duration>,
-    ) -> Result<()> {
+    async fn attach(&mut self, arena: &Value, id: String, practice: bool) -> Result<()> {
         let session = self.api.host(arena)?.connect().await?;
         let readout = self.active.as_ref().and_then(|bot| {
             matches!(&bot.target, Target::QuickMatch(current) if current == &id)
@@ -767,20 +817,55 @@ impl App {
             practice,
             phase: None,
             ready: String::new(),
-            duration,
-            deadline: None,
+            clock: String::new(),
         });
         Ok(())
     }
 
-    pub async fn poll_host(&mut self) {
+    pub fn active_match_id(&self) -> Option<&str> {
+        self.active.as_ref().and_then(|bot| bot.target.match_id())
+    }
+
+    async fn clear_match(&mut self, id: &str) {
+        if self.host.as_ref().is_some_and(|host| host.id == id) {
+            self.host = None;
+        }
+        if self.active_match_id() == Some(id) {
+            self.stop().await;
+            self.active = None;
+        }
+        if self
+            .watch_url
+            .as_ref()
+            .is_some_and(|link| link.arena_id == id)
+        {
+            self.watch_url = None;
+        }
+        if matches!(&self.page, Page::RunningMatch(current) | Page::Lobby(current) if current == id)
+        {
+            self.page = Page::Matches;
+        }
+        self.names.remove(id);
+    }
+
+    pub async fn finish_match(&mut self, id: &str, summary: &str) {
+        self.clear_match(id).await;
+        self.journal.log(summary.to_owned());
+    }
+
+    pub async fn poll_host(&mut self) -> Option<(String, String)> {
         let Some(host) = &mut self.host else {
             // This branch is used in select! while no host connection exists.
-            std::future::pending::<()>().await;
-            return;
+            return std::future::pending().await;
         };
         match host.session.next_event().await {
-            Ok(Some(event)) => host.receive(event.tick, event.message),
+            Ok(Some(event)) => match event.message {
+                ServerMessage::MatchResult(result) => {
+                    // Finish outside select! so another event cannot cancel process cleanup.
+                    return Some((host.id.clone(), crate::hosted::result_summary(&result)));
+                }
+                message => host.receive(event.tick, message),
+            },
             result => {
                 if let Err(error) = result {
                     self.journal.log(format!("Host connection lost: {error}"));
@@ -788,28 +873,41 @@ impl App {
                 self.host = None;
             }
         }
+        None
     }
 
     pub async fn tick(&mut self) -> Result<Option<String>> {
-        if let Some(host) = &mut self.host
-            && host
-                .deadline
-                .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            let id = host.id.clone();
-            host.deadline = None;
-            self.api.end_match(&id).await?;
-            self.host = None;
-            return Ok(Some("Hosted match reached its time limit".into()));
-        }
         let Some(bot) = &mut self.active else {
             return Ok(None);
         };
-        let Some(process) = &mut bot.process else {
-            return Ok(None);
-        };
+        let exited = bot
+            .process
+            .as_mut()
+            .map(Process::exited)
+            .transpose()?
+            .flatten();
+        if exited.is_some()
+            && let Some(mut process) = bot.process.take()
+        {
+            // Drain the runner's last status line before deciding why it exited.
+            process.wait().await?;
+        }
         let runner = self.journal.status();
-        let exited = process.exited()?;
+        if bot.process.is_none()
+            && runner.as_deref() == Some("complete")
+            && let Some(id) = bot.target.match_id()
+        {
+            if self.host.as_ref().is_some_and(|host| host.id == id) {
+                // The host socket still owes us the authoritative score.
+                return Ok(None);
+            }
+            let id = id.to_owned();
+            self.clear_match(&id).await;
+            return Ok(Some("Match complete".into()));
+        }
+        if exited.is_none() && bot.process.is_none() {
+            return Ok(None);
+        }
         if let Target::Practice(id) = &bot.target {
             let disconnected = runner.as_deref() == Some("disconnected");
             if ((disconnected && !bot.checked_disconnect) || exited.is_some())
@@ -836,9 +934,6 @@ impl App {
             }
         }
         if let Some(status) = exited {
-            if let Some(mut process) = bot.process.take() {
-                let _ = process.wait().await;
-            }
             if bot.launch_deadline.take().is_some()
                 && self.journal.status().as_deref() != Some("ready")
             {
@@ -872,11 +967,12 @@ impl App {
     pub fn live_summary(&self) -> String {
         let host = self.host.as_ref().map(|host| {
             format!(
-                "Host {}  {}  {}",
+                "Host {}  {}  {} {}",
                 host.id,
                 host.phase
                     .map(|phase| format!("{phase:?}"))
                     .unwrap_or_else(|| "connecting".into()),
+                host.clock,
                 host.ready,
             )
         });
@@ -924,7 +1020,7 @@ impl App {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<String> {
         let get = |index: usize| input.get(index).map(|v| v.as_str()).unwrap_or("");
-        let name = || self.settings.current().team.clone();
+        let practice_name = || self.settings.current().team.clone().unwrap_or_default();
         match action {
             Action::Open(page) => {
                 self.after_selection = None;
@@ -990,15 +1086,9 @@ impl App {
                     return Err(err("Give the new profile a unique name"));
                 }
                 let server = PlayerClient::new(get(1).trim())?.origin();
-                self.settings.profiles.insert(
-                    label.into(),
-                    Profile {
-                        server,
-                        email: String::new(),
-                        team: "Player".into(),
-                        bot: None,
-                    },
-                );
+                self.settings
+                    .profiles
+                    .insert(label.into(), Profile::new(server));
                 return self.switch(label.into()).await;
             }
             Action::Switch(label) => return self.switch(label).await,
@@ -1062,12 +1152,12 @@ impl App {
                 }
             }
             Action::Team => {
-                let team = get(0).trim();
-                if team.is_empty() {
-                    return Err(err("Team name cannot be empty"));
-                }
-                self.settings.current_mut().team = team.into();
+                self.settings.current_mut().set_team_name(get(0));
                 self.settings.save()?;
+                return Ok(match &self.settings.current().team {
+                    Some(name) => format!("Default team name saved · {name}"),
+                    None => "Default team name cleared. Matches will assign a name.".into(),
+                });
             }
             Action::SelectBot => {
                 let path = Path::new(get(0)).canonicalize()?;
@@ -1103,7 +1193,7 @@ impl App {
                     .await?;
                 let id = string(&arena, "arenaId")?.to_owned();
                 let result = self
-                    .connection(&arena, &arena, "practice", name())
+                    .connection(&arena, &arena, "practice", practice_name())
                     .and_then(|connection| {
                         self.launch(
                             bot,
@@ -1116,24 +1206,18 @@ impl App {
                 if let Err(error) = result {
                     return Err(after_cleanup(error, self.api.end_practice(&id).await));
                 }
-                self.watch_url = arena["watchPath"]
-                    .as_str()
-                    .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-                    .map(|p| format!("{}{p}", self.api.origin()));
+                self.watch_url = self.practice_watch(&arena);
                 self.page = Page::Practice;
             }
             Action::RecoverPractice(ref arena) => {
-                let team_name = name();
+                let team_name = practice_name();
                 let (bot, manifest) = self.prepared(cancel).await?;
                 let id = string(arena, "arenaId")?.to_owned();
                 let grant = self.api.rotate_practice_credential(&id).await?;
                 let connection = self.connection(arena, &grant, "practice", team_name)?;
                 self.launch(bot, manifest, connection, Target::Practice(id), false)?;
                 self.page = Page::Practice;
-                self.watch_url = arena["watchPath"]
-                    .as_str()
-                    .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-                    .map(|p| format!("{}{p}", self.api.origin()));
+                self.watch_url = self.practice_watch(arena);
             }
             Action::Stop => {
                 self.stop().await;
@@ -1175,12 +1259,12 @@ impl App {
             }
             Action::Join(id) => {
                 let (bot, manifest) = self.prepared(cancel).await?;
-                let team_name = match get(0).trim() {
-                    "" => &self.settings.current().team,
-                    name => name,
-                };
+                let team_name = get(0).trim();
                 let password = (!get(1).is_empty()).then(|| get(1));
-                let grant = self.api.join_match(&id, Some(team_name), password).await?;
+                let grant = self
+                    .api
+                    .join_match(&id, (!team_name.is_empty()).then_some(team_name), password)
+                    .await?;
                 let claim = string(&grant, "claimId")?.to_owned();
                 let result = self
                     .connection(&grant, &grant, "controller", string(&grant, "name")?.into())
@@ -1199,7 +1283,10 @@ impl App {
                 if let Err(error) = result {
                     return Err(after_cleanup(error, self.api.leave_team(&id, &claim).await));
                 }
-                self.watch_url = self.api.watch_link(&id).await.ok().map(Into::into);
+                self.watch_url = self.api.watch_link(&id).await.ok().map(|url| WatchLink {
+                    arena_id: id,
+                    url: url.into(),
+                });
             }
             Action::ConnectClaim { id, claim, replace } => {
                 let (bot, manifest) = self.prepared(cancel).await?;
@@ -1209,10 +1296,7 @@ impl App {
                     self.api.connect_team(&id, &claim).await?
                 };
                 let claim = string(&grant, "claimId")?.to_owned();
-                let team_name = grant["name"]
-                    .as_str()
-                    .unwrap_or(&self.settings.current().team)
-                    .into();
+                let team_name = string(&grant, "name")?.into();
                 let connection = self.connection(&grant, &grant, "controller", team_name)?;
                 self.launch(
                     bot,
@@ -1224,7 +1308,10 @@ impl App {
                     },
                     false,
                 )?;
-                self.watch_url = self.api.watch_link(&id).await.ok().map(Into::into);
+                self.watch_url = self.api.watch_link(&id).await.ok().map(|url| WatchLink {
+                    arena_id: id,
+                    url: url.into(),
+                });
                 if !replace {
                     self.page = Page::Logs;
                 }
@@ -1232,15 +1319,15 @@ impl App {
             Action::QuickPlay(controller) => self.quick_play(controller, cancel).await?,
             Action::ToggleOpponent => self.advanced_practice = !self.advanced_practice,
             Action::CreateMatch => {
-                let duration = if get(4).is_empty() {
-                    None
+                let minutes = if get(4).is_empty() {
+                    5
                 } else {
-                    let minutes: u64 = get(4).parse()?;
-                    if !(1..=1440).contains(&minutes) {
-                        return Err(err("Duration must be 1–1440 minutes"));
-                    }
-                    Some(Duration::from_secs(minutes * 60))
+                    get(4).parse::<u16>()?
                 };
+                let max = program_the_flag_sdk::protocol::MAX_REGULATION_MINUTES;
+                if minutes > max {
+                    return Err(err(format!("Duration must be 0–{max} minutes")));
+                }
                 let access = access(get(1), get(2))?;
                 let config = if get(5).is_empty() {
                     let mut config = self.api.match_defaults().await?;
@@ -1262,11 +1349,13 @@ impl App {
                 };
                 let arena = self
                     .api
-                    .create_match(&json!({"access":access,"config":config}))
+                    .create_match(
+                        &json!({"access":access,"config":config,"timeLimitMinutes":minutes}),
+                    )
                     .await?;
                 let id = string(&arena, "matchId")?.to_owned();
                 self.names.insert(id.clone(), get(0).trim().into());
-                self.attach(&arena, id.clone(), false, duration)
+                self.attach(&arena, id.clone(), false)
                     .await
                     .map_err(|error| {
                         err(format!(
@@ -1279,43 +1368,35 @@ impl App {
                     &arena,
                     string(&arena, "arenaId")?.into(),
                     arena["kind"] == "practice",
-                    None,
                 )
                 .await?
             }
-            Action::Host(command) => self.host_command(command, get(0)).await?,
+            Action::Host(command) => return self.host_command(command, get(0)).await,
             Action::Detach => {
                 self.host = None;
             }
             Action::EndMatch(id) => {
                 self.api.end_match(&id).await?;
-                if self.host.as_ref().is_some_and(|host| host.id == id) {
-                    self.host = None;
-                }
-                if self.active.as_ref().is_some_and(|bot| matches!(&bot.target, Target::Match { id: match_id, .. } | Target::QuickMatch(match_id) if match_id == &id)) {
-                    self.stop().await;
-                    self.active = None;
-                }
-                if self.page == Page::RunningMatch(id) {
-                    self.page = Page::Matches;
-                }
-                self.watch_url = None;
+                self.clear_match(&id).await;
             }
             Action::WatchInBrowser(id) => {
                 let url = self.api.watch_link(&id).await?;
-                self.watch_url = Some(url.to_string());
+                self.watch_url = Some(WatchLink {
+                    arena_id: id,
+                    url: url.to_string(),
+                });
                 crate::tui::open_url(url.as_str())?;
             }
             Action::Watch(id) => {
-                self.watch_url = Some(self.api.watch_link(&id).await?.into());
+                self.watch_url = Some(WatchLink {
+                    url: self.api.watch_link(&id).await?.into(),
+                    arena_id: id,
+                });
             }
             Action::WatchPractice(arena) => {
-                self.watch_url = arena["watchPath"]
-                    .as_str()
-                    .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-                    .map(|p| format!("{}{p}", self.api.origin()));
-                if let Some(url) = &self.watch_url {
-                    crate::tui::open_url(url)?;
+                self.watch_url = self.practice_watch(&arena);
+                if let Some(link) = &self.watch_url {
+                    crate::tui::open_url(&link.url)?;
                 }
             }
             Action::Tournament(id) => {
@@ -1392,7 +1473,24 @@ impl App {
                         "auto" | "" => false,
                         _ => return Err(err("Advancement must be auto or manual")),
                     };
-                    json!({"access":access(get(1), get(4))?, "event":{"title":get(0).trim(),"stages":stages,"manualAdvancement":manual}})
+                    let mut event =
+                        json!({"title":get(0).trim(),"stages":stages,"manualAdvancement":manual});
+                    match get(5).trim() {
+                        "full" | "" => {
+                            event["format"] = json!("fullPlacement");
+                            event["standaloneGrandFinal"] = match get(6).trim() {
+                                "standalone" | "" => json!(true),
+                                "parallel" => json!(false),
+                                _ => return Err(err("Final must be standalone or parallel")),
+                            };
+                            if !get(7).is_empty() {
+                                event["placementPreset"] = read_json(get(7))?;
+                            }
+                        }
+                        "single" => event["format"] = json!("singleElimination"),
+                        _ => return Err(err("Format must be full or single")),
+                    }
+                    json!({"access":access(get(1), get(4))?, "event":event})
                 } else {
                     let request = self
                         .imported_event
@@ -1524,7 +1622,7 @@ impl App {
                     .await
                     .ok()
                     .and_then(|event| event["myTeam"]["name"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| self.settings.current().team.clone());
+                    .unwrap_or_default();
                 let connection = self.connection(&grant, &grant, "tournament", team_name)?;
                 let secret = Zeroizing::new(serde_json::to_string(&grant)?);
                 self.event_credentials.insert(id.clone(), secret.clone());
@@ -1548,7 +1646,17 @@ impl App {
         .into())
     }
 
-    async fn host_command(&mut self, command: HostCommand, config_path: &str) -> Result<()> {
+    fn practice_watch(&self, arena: &Value) -> Option<WatchLink> {
+        let path = arena["watchPath"]
+            .as_str()
+            .filter(|p| p.starts_with('/') && !p.starts_with("//"))?;
+        Some(WatchLink {
+            arena_id: arena["arenaId"].as_str()?.into(),
+            url: format!("{}{path}", self.api.origin()),
+        })
+    }
+
+    async fn host_command(&mut self, command: HostCommand, config_path: &str) -> Result<String> {
         let host = self
             .host
             .as_mut()
@@ -1567,15 +1675,17 @@ impl App {
                 host.session.reset_practice(stats).await?
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let summary = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = host.session.next_event().await? {
                 match event.message {
                     ServerMessage::Ack(ack) if ack.acknowledged_sequence == seq => {
-                        if matches!(command, HostCommand::Reset) {
-                            host.deadline = None;
-                        }
-                        return Ok(());
+                        return Ok(None);
                     }
+                    ServerMessage::MatchResult(result) => {
+                        return Ok(Some(crate::hosted::result_summary(&result)));
+                    }
+                    ServerMessage::Error(error)
+                        if error.recoverable && error.code == "match_finished" => {}
                     ServerMessage::Error(ref error) if error.related_sequence == Some(seq) => {
                         return Err(err(format!("{}: {}", error.code, error.message)));
                     }
@@ -1584,8 +1694,25 @@ impl App {
             }
             Err(err("Host connection closed before acknowledgement"))
         })
-        .await?
+        .await??;
+        if let Some(summary) = summary {
+            let id = host.id.clone();
+            self.finish_match(&id, &summary).await;
+            Ok(summary)
+        } else {
+            Ok("Done".into())
+        }
     }
+}
+
+fn clock_label(clock: program_the_flag_sdk::protocol::MatchClock) -> String {
+    let seconds = clock.seconds_remaining;
+    format!(
+        "{} {}:{:02}",
+        if clock.overtime { "OT" } else { "REG" },
+        seconds / 60,
+        seconds % 60
+    )
 }
 
 impl Host {
@@ -1596,9 +1723,7 @@ impl Host {
         match message {
             ServerMessage::StateSnapshot(state) => {
                 self.phase = Some(state.phase);
-                if state.phase == MatchPhase::Running && self.deadline.is_none() {
-                    self.deadline = self.duration.map(|duration| Instant::now() + duration);
-                }
+                self.clock = state.clock.map(clock_label).unwrap_or_default();
             }
             ServerMessage::MatchConfig(config) => {
                 self.ready = config
@@ -1953,6 +2078,29 @@ mod menu_tests {
     }
 
     #[test]
+    fn placement_practice_uses_the_shared_roster_and_requests_the_correct_preset() {
+        let event = json!({"releasedStages":1,"tournament":{"config":{"stages":[{"name":"Final"}]},
+            "rounds":[[{"positions":[1,2]},{"positions":[3,4]}]],"event":{"resolvedPlacement":{"roster":[{"count":3},{"count":2}]}}}});
+        let mut items = Vec::new();
+        App::practice_stage_items("cup", &event, &mut items);
+        assert_eq!(items.len(), 4);
+        let Action::Open(Page::PracticeSetup(field)) = &items[3].action else {
+            panic!()
+        };
+        assert!(matches!(
+            field,
+            PracticeField::Tournament {
+                placement_size: Some(5),
+                ..
+            }
+        ));
+        assert_eq!(
+            field.setup(),
+            json!({"preset":{"tournamentId":"cup","stage":0,"side":1,"placement":true}})
+        );
+    }
+
+    #[test]
     fn resolves_only_games_links_and_unique_match_ids() {
         let games = json!([
             {"gameType":"match","gameId":"abcdef01999999999999999999999999","watchPath":"/watch/first"},
@@ -2030,6 +2178,40 @@ mod menu_tests {
         assert!(event_summary(&payload).is_err());
     }
 
+    #[test]
+    fn name_conflicts_reopen_only_the_registration_name() {
+        let conflict = PlayerError::Api {
+            status: 409,
+            code: "team_name_taken".into(),
+            message: String::new(),
+        };
+        let mut join = Item::new("Join match", Action::Join("lobby".into()))
+            .fields([field("Team name", ""), secret("Match password")]);
+        let notice = join.retry_team_name(&conflict, "Owls").unwrap();
+        assert!(notice.contains("match") && notice.contains("Ctrl+U"));
+        assert_eq!(join.fields[0].default, "Owls");
+        assert!(join.fields[1].secret && join.fields[1].default.is_empty());
+
+        let mut register = Item::new("Register", Action::Register("event".into()))
+            .fields([field("Team name", "")]);
+        let missing = PlayerError::Api {
+            status: 400,
+            code: "invalid_team_name".into(),
+            message: String::new(),
+        };
+        assert!(
+            register
+                .retry_team_name(&missing, "")
+                .unwrap()
+                .contains("Enter a tournament team name")
+        );
+        let notice = register.retry_team_name(&conflict, "Player").unwrap();
+        assert!(notice.contains("tournament") && !notice.contains("automatic"));
+        assert_eq!(register.fields[0].default, "Player");
+        let unrelated = PlayerError::Invalid("Invalid team name".into());
+        assert!(register.retry_team_name(&unrelated, "Other").is_none());
+    }
+
     #[tokio::test]
     async fn cpu_match_confirmation_precedes_creation_for_both_opponents() {
         let mut app = App::with_settings(
@@ -2038,10 +2220,14 @@ mod menu_tests {
             Settings::default(),
         )
         .unwrap();
-        app.settings.current_mut().team = "Study side".into();
         app.signed_in = true;
         let (_tx, mut cancel) = watch::channel(false);
-        for cpu in [ControllerType::Cpu, ControllerType::CpuAdvanced] {
+        for (cpu, name, label) in [
+            (ControllerType::Cpu, "", "assigned automatically"),
+            (ControllerType::CpuAdvanced, "Player", "Player"),
+            (ControllerType::Cpu, "Study side", "Study side"),
+        ] {
+            app.settings.current_mut().set_team_name(name);
             app.select(Item::new("CPU", Action::QuickPlay(cpu)), &mut cancel)
                 .await
                 .unwrap();
@@ -2049,7 +2235,7 @@ mod menu_tests {
             assert!(
                 prompt.confirm
                     && prompt.label.contains("Public match")
-                    && prompt.label.contains("Study side")
+                    && prompt.label.contains(label)
             );
             app.cancel_form();
             assert!(app.active.is_none());
@@ -2134,7 +2320,7 @@ mod menu_tests {
         assert_eq!(app.page, Page::Main);
         let (_tx, mut cancel) = watch::channel(false);
         assert!(
-            app.submit(Action::Login(false), &[], &mut cancel)
+            app.submit(Item::auth(false, ""), &[], &mut cancel)
                 .await
                 .is_err()
         );

@@ -46,7 +46,7 @@ impl App {
             } else if self.page == Page::Local {
                 self.local.as_ref().and_then(|l| l.watch_url())
             } else {
-                self.watch_url.clone()
+                self.watch_url.as_ref().map(|link| link.url.clone())
             },
         }
     }
@@ -108,7 +108,12 @@ impl App {
     }
 
     async fn page_items(&self, items: &mut Vec<Item>, details: &mut Vec<String>) -> Result<()> {
-        let team = || field("Team name", self.settings.current().team.clone());
+        let team = || {
+            field(
+                "Team name (blank for automatic)",
+                self.settings.current().team.as_deref().unwrap_or_default(),
+            )
+        };
         match &self.page {
             Page::Main => {
                 if let Some(label) = self.selected_bot_label() {
@@ -363,10 +368,17 @@ impl App {
                 ));
                 let preset = field.preset();
                 let grant = preset.and_then(|(id, _, _)| self.event_grants.get(id));
-                let size = self
-                    .api
-                    .practice_roster_size(preset, grant.map(|v| v.as_str()))
-                    .await?;
+                let size = if let PracticeField::Tournament {
+                    placement_size: Some(size),
+                    ..
+                } = field
+                {
+                    *size as usize
+                } else {
+                    self.api
+                        .practice_roster_size(preset, grant.map(|v| v.as_str()))
+                        .await? as usize
+                };
                 details.push(format!("{size} runners per team"));
                 if let Some(label) = self.selected_bot_label() {
                     details.push(label);
@@ -458,7 +470,7 @@ impl App {
                         field("Visibility (public/private)", "public"),
                         secret("Private password"),
                         field("Opponent (cpu/cpu_advanced/external)", "cpu"),
-                        field("Time limit in minutes (optional)", ""),
+                        field("Regulation minutes (1–118, 0 for untimed)", "5"),
                         field("Match config JSON path (optional)", ""),
                         field("Units per team (optional)", ""),
                     ]));
@@ -601,6 +613,12 @@ impl App {
                         ),
                         field("Stage advancement (auto/manual)", "auto"),
                         secret("Private password"),
+                        field("Format (full/single)", "full"),
+                        field(
+                            "Final (standalone/parallel, standalone at 50)",
+                            "standalone",
+                        ),
+                        field("Placement preset JSON path (optional)", ""),
                     ]),
                 );
                 items.push(
@@ -684,17 +702,31 @@ impl App {
                 stage + 1,
                 value(entry, "name")
             );
-            for side in 0..2 {
-                let field = PracticeField::Tournament {
-                    id: id.into(),
-                    stage,
-                    side,
-                    name: name.clone(),
-                };
-                items.push(Item::new(
-                    format!("Practice {}", field.label()),
-                    Action::Open(Page::PracticeSetup(field)),
-                ));
+            let mut add = |name: String, placement_size| {
+                for side in 0..2 {
+                    let field = PracticeField::Tournament {
+                        id: id.into(),
+                        stage,
+                        side,
+                        placement_size,
+                        name: name.clone(),
+                    };
+                    items.push(Item::new(
+                        format!("Practice {}", field.label()),
+                        Action::Open(Page::PracticeSetup(field)),
+                    ));
+                }
+            };
+            add(name.clone(), None);
+            let tournament = &event["tournament"];
+            if entries(&tournament["rounds"][stage])
+                .any(|f| f["positions"][0].as_u64().unwrap_or(0) > 1)
+            {
+                let roster = &tournament["event"]["resolvedPlacement"]["roster"];
+                let count = entries(roster)
+                    .filter_map(|unit| unit["count"].as_u64())
+                    .sum();
+                add(format!("{name} · Placement"), Some(count));
             }
         }
     }

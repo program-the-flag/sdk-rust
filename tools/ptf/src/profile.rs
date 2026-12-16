@@ -6,8 +6,24 @@ use std::{collections::BTreeMap, env, fs, io::Write, path::PathBuf};
 pub struct Profile {
     pub server: String,
     pub email: String,
-    pub team: String,
+    pub team: Option<String>,
     pub bot: Option<PathBuf>,
+}
+
+impl Profile {
+    pub fn new(server: String) -> Self {
+        Self {
+            server,
+            email: String::new(),
+            team: None,
+            bot: None,
+        }
+    }
+
+    pub fn set_team_name(&mut self, name: &str) {
+        let name = name.trim();
+        self.team = (!name.is_empty()).then(|| name.to_owned());
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,12 +38,7 @@ impl Default for Settings {
             active: "Hosted game".into(),
             profiles: BTreeMap::from([(
                 "Hosted game".into(),
-                Profile {
-                    server: "https://programtheflag.dev".into(),
-                    email: String::new(),
-                    team: "Player".into(),
-                    bot: None,
-                },
+                Profile::new("https://programtheflag.dev".into()),
             )]),
         }
     }
@@ -95,4 +106,26 @@ pub fn entry(origin: &str, account: &str, kind: &str) -> keyring::Result<keyring
     // A JSON tuple prevents collisions between origin, account and resource ID.
     let key = serde_json::json!([origin, account.trim().to_lowercase(), kind]).to_string();
     keyring::Entry::new("Program the Flag CLI", &key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_round_trip_preserves_explicit_names_and_clearing() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.current().team, None);
+        for (input, expected) in [
+            ("  Player  ", Some("Player")),
+            ("", None),
+            ("Night Owls", Some("Night Owls")),
+            ("   ", None),
+        ] {
+            settings.current_mut().set_team_name(input);
+            let saved = serde_json::to_vec(&settings).unwrap();
+            settings = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(settings.current().team.as_deref(), expected);
+        }
+    }
 }

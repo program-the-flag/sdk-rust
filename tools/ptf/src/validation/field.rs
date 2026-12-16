@@ -20,6 +20,7 @@ impl Field {
         };
         let mut teams = Vec::new();
         let mut state = StateSnapshot {
+            clock: None,
             phase: MatchPhase::Lobby,
             teams: vec![],
             scores: vec![],
@@ -66,6 +67,7 @@ impl Field {
                 flags: vec![flag],
             });
             state.scores.push(TeamScore {
+                flag_pickups: 0,
                 team_id: id.into(),
                 score: 0,
             });

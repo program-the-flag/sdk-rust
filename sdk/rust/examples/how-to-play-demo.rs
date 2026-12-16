@@ -36,7 +36,7 @@ fn controls(unit: &UnitState) -> UnitInput {
 
 // Keep the one-use code in the fragment so it stays out of HTTP requests.
 fn open_demo(origin: &str, code: &str) {
-    let page = format!("{origin}/how-to-play.html#demo");
+    let page = format!("{origin}/documentation.html#demo");
     let mut opener =
         if let Some(browser) = env::var_os("PTF_DEMO_BROWSER").filter(|s| !s.is_empty()) {
             Command::new(browser)

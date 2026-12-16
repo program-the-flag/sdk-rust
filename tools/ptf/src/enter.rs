@@ -9,10 +9,21 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) fn name_hint(mut error: PlayerError, hint: &str) -> PlayerError {
+    if let PlayerError::Api { code, message, .. } = &mut error
+        && code == "team_name_taken"
+    {
+        message.push(' ');
+        message.push_str(hint);
+    }
+    error
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Enter {
     /// Tournament ID from the invitation page.
     id: String,
+    /// Name for first registration. Required if the profile has no default.
     #[arg(long)]
     team: Option<String>,
     /// Store the reusable grant in an owner-only file instead of the OS keyring.
@@ -26,7 +37,7 @@ pub(crate) struct Enter {
     supplied: bool,
 }
 
-pub(crate) async fn account() -> Result<(PlayerClient, String, String)> {
+pub(crate) async fn account() -> Result<(PlayerClient, String, Option<String>)> {
     let settings = profile::Settings::load()?;
     let profile = settings.current();
     let api =
@@ -112,17 +123,21 @@ impl Enter {
         };
         let detail = api.tournament(&self.id, event_grant.as_deref()).await?;
         let team = if detail["myTeam"].is_null() {
-            api.enter_event_with_grant(
-                &self.id,
-                self.team.as_deref().unwrap_or(&default_team),
-                event_grant.as_deref(),
-            )
-            .await?["myTeam"]
+            let name = self.team.as_deref().or(default_team.as_deref())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or("Choose a tournament team name with --team \"New name\" or set a default in Profiles.")?;
+            api.enter_event_with_grant(&self.id, name, event_grant.as_deref())
+                .await
+                .map_err(|error| name_hint(error, "Retry with --team \"New name\"."))?["myTeam"]
                 .clone()
         } else {
             detail["myTeam"].clone()
         };
         let id = team["id"].as_str().ok_or("Missing team id")?;
+        let name = team["name"]
+            .as_str()
+            .ok_or("Missing registered team name")?;
         let target = format!("/ws/v2/tournaments/{}/controller", self.id);
         let kind = format!("event:{}", self.id);
         let key = || profile::entry(&api.origin(), &email, &kind);
@@ -207,7 +222,7 @@ impl Enter {
             ),
             team_id: id.into(),
             role: "tournament",
-            team_name: team["name"].as_str().unwrap_or(&default_team).into(),
+            team_name: name.into(),
         })
     }
 }

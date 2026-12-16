@@ -7,6 +7,7 @@ pub(super) struct MatchReadout {
     cpu: Option<(String, String)>,
     advanced: bool,
     ready: bool,
+    period: Option<String>,
     tick_rate: u16,
     tick: u64,
     score: Option<(u32, u32)>,
@@ -21,6 +22,7 @@ impl MatchReadout {
             cpu: None,
             advanced: false,
             ready: false,
+            period: None,
             tick_rate: 0,
             tick: 0,
             score: None,
@@ -49,6 +51,7 @@ impl MatchReadout {
             }
             ServerMessage::StateSnapshot(state) => {
                 self.tick = tick;
+                self.period = state.clock.map(clock_label);
                 self.input = state
                     .teams
                     .iter()
@@ -76,6 +79,7 @@ impl MatchReadout {
             .checked_div(u64::from(self.tick_rate))
             .map(|seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60))
             .unwrap_or_else(|| "—".into());
+        let clock = self.period.as_ref().unwrap_or(&clock);
         let score = self
             .score
             .map(|(own, cpu)| format!("{own} – {cpu}"))
@@ -128,9 +132,11 @@ impl App {
         cpu.controller_type = controller;
         let arena = self
             .api
-            .create_match(
-                &json!({"config":config, "access":{"visibility":"public"}, "claimTeam":{"name":self.settings.current().team}}),
-            )
+            .create_match(&json!({
+                "config": config,
+                "access": { "visibility": "public" },
+                "claimTeam": { "name": self.settings.current().team },
+            }))
             .await?;
         let id = string(&arena, "matchId")?.to_owned();
         let result = self
@@ -170,7 +176,7 @@ impl App {
             Target::QuickMatch(id.into()),
             false,
         )?;
-        self.attach(arena, id.into(), false, None).await?;
+        self.attach(arena, id.into(), false).await?;
 
         // Use the server's readiness signal even for bots without structured runner logs.
         let host = self.host.as_mut().expect("attached host");
@@ -188,7 +194,7 @@ impl App {
                 result.map_err(|_| err("Bot did not become ready. See Logs."))??,
             _ = cancel.wait_for(|requested| *requested) => return Err(err("CPU match launch cancelled")),
         }
-        self.host_command(HostCommand::Start, "").await
+        self.host_command(HostCommand::Start, "").await.map(|_| ())
     }
 
     pub(super) fn match_details(&self, id: &str) -> Vec<String> {
@@ -213,6 +219,114 @@ mod tests {
     use super::*;
     use program_the_flag_sdk::protocol::{StateSnapshot, TeamScore, TeamState};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completion_clears_the_matching_bot_in_either_socket_order() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        for bot_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut settings = Settings::default();
+            settings.current_mut().server = format!("http://{}", listener.local_addr().unwrap());
+            let mut app = App::with_settings(Journal::default(), None, settings).unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("bot.toml");
+            let command = if bot_first {
+                r#"echo 'PTF_STATUS {"version":1,"event":"complete"}'"#
+            } else {
+                "exec sleep 30"
+            };
+            fs::write(
+                &path,
+                format!(
+                    r#"version = 1
+name = "fixture"
+launch = ["sh", "-c", {command:?}]
+runner_status = true
+"#
+                ),
+            )
+            .unwrap();
+            app.launch(
+                Bot::load(&path).unwrap(),
+                path,
+                Connection {
+                    url: "ws://localhost".into(),
+                    credential: Zeroizing::new("test-secret".into()),
+                    role: "controller",
+                    team_id: "red".into(),
+                    team_name: "Red".into(),
+                },
+                Target::QuickMatch("game".into()),
+                false,
+            )
+            .unwrap();
+            let server = async {
+                let mut peer = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                peer.next().await.unwrap().unwrap();
+                peer.send(Message::text(json!({
+                    "type":"welcome","sequence":1,"tick":1,
+                    "payload":{"connectionId":"test","role":"host","teamId":null,"phase":"running"}
+                }).to_string())).await.unwrap();
+                peer
+            };
+            let arena = json!({"hostWebsocketPath":"/ws/v2/matches/game/host"});
+            let (mut peer, attached) =
+                tokio::join!(server, app.attach(&arena, "game".into(), false));
+            attached.unwrap();
+            app.page = Page::RunningMatch("game".into());
+            app.watch_url = Some(WatchLink {
+                arena_id: "game".into(),
+                url: "test".into(),
+            });
+            app.clear_match("different").await;
+            assert!(app.active.is_some() && app.watch_url.is_some() && app.host.is_some());
+            if bot_first {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while app.active.as_ref().unwrap().process.is_some() {
+                        assert!(app.tick().await.unwrap().is_none());
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            peer.send(Message::text(
+                json!({
+                    "type":"match_result","sequence":2,"tick":20,
+                    "payload":{"decision":"draw","winner":null,"tournament":null,"teams":[
+                        {"id":"red","name":"Red","color":"#ff0000","score":0,"flagPickups":2},
+                        {"id":"blue","name":"Blue","color":"#0000ff","score":0,"flagPickups":1}
+                    ]}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let (id, summary) = app.poll_host().await.unwrap();
+            app.finish_match(&id, &summary).await;
+            assert_eq!(app.page, Page::Matches);
+            assert!(app.host.is_none() && app.active.is_none() && app.watch_url.is_none());
+            assert!(summary.starts_with("Draw · Score tied"));
+            assert_eq!(app.journal.lines(), vec![summary]);
+            app.page = Page::Main;
+            let items = app.cached_view().await.items;
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item.action, Action::QuickPlay(_)))
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item.action, Action::Open(Page::RunningMatch(_))))
+            );
+        }
+    }
+
     #[test]
     fn score_and_input_follow_team_ids_and_clock_uses_simulation_ticks() {
         let mut readout = MatchReadout::new(&Connection {
@@ -225,13 +339,16 @@ mod tests {
         readout.cpu = Some(("home".into(), "Otters".into()));
         readout.tick_rate = 30;
         let mut snapshot = StateSnapshot {
+            clock: None,
             phase: MatchPhase::Running,
             scores: vec![
                 TeamScore {
+                    flag_pickups: 0,
                     team_id: "home".into(),
                     score: 2,
                 },
                 TeamScore {
+                    flag_pickups: 0,
                     team_id: "away".into(),
                     score: 5,
                 },

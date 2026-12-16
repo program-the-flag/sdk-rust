@@ -378,6 +378,7 @@ async fn negotiates_events_and_sends_controller_commands() {
                 assert!(query.contains(&"asymmetricMaps=1"));
                 assert!(query.contains(&"diagonalJails=1"));
                 assert_eq!(query.contains(&"connectionMetrics=1"), team.is_some());
+                assert_eq!(query.contains(&"matchResult=1"), team.is_some());
                 assert_eq!(req.headers()["x-ptf-controller-credential"], "fixture");
                 assert_eq!(
                     req.headers()

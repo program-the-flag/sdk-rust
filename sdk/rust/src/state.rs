@@ -29,6 +29,7 @@ struct Frame(
     Vec<TeamRow>,
     Vec<UnitRow>,
     Vec<FlagRow>,
+    #[serde(default)] Option<(Option<MatchClock>, Vec<u32>)>,
 );
 
 fn identifier(value: &str) -> bool {
@@ -71,14 +72,33 @@ impl Decoder {
             return Err(Error::protocol("state frame too large"));
         }
         let mut de = rmp_serde::Deserializer::new(Cursor::new(bytes));
-        let Frame(wire, kind, version, base, tick, phase, new_index, scores, teams, units, flags) =
-            Frame::deserialize(&mut de).map_err(Error::protocol)?;
+        let Frame(
+            wire,
+            kind,
+            version,
+            base,
+            tick,
+            phase,
+            new_index,
+            scores,
+            teams,
+            units,
+            flags,
+            extra,
+        ) = Frame::deserialize(&mut de).map_err(Error::protocol)?;
         if de.position() != bytes.len() as u64
-            || wire != 2
+            || !matches!(
+                (wire, bytes[0], extra.is_some()),
+                (2, 0x9b, false) | (3, 0x9c, true)
+            )
             || !(1..=MAX_WIRE_INTEGER).contains(&version)
             || tick > MAX_WIRE_INTEGER
         {
             return Err(Error::protocol("invalid state header or trailing bytes"));
+        }
+        let (clock, pickups) = extra.unwrap_or_else(|| (None, vec![0; scores.len()]));
+        if pickups.len() != scores.len() {
+            return Err(Error::protocol("invalid flag pickup count"));
         }
         let phase = match phase.as_str() {
             "lobby" => MatchPhase::Lobby,
@@ -143,11 +163,14 @@ impl Decoder {
             return Ok(Decoded::Stale);
         }
         let snapshot = StateSnapshot {
+            clock,
             phase,
             scores: scores
                 .into_iter()
                 .zip(team_ids)
-                .map(|(score, id)| TeamScore {
+                .zip(pickups)
+                .map(|((score, id), flag_pickups)| TeamScore {
+                    flag_pickups,
                     team_id: id.clone(),
                     score,
                 })
@@ -233,6 +256,24 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn overtime_state() {
+        let mut decoder = Decoder::default();
+        for (frame, remaining, steals) in [("overtime", 90, 3), ("overtimeDynamic", 89, 4)] {
+            let Decoded::Snapshot(_, state, _) = decoder.decode(&fixture(frame)).unwrap() else {
+                panic!("no snapshot")
+            };
+            assert_eq!(
+                state.clock,
+                Some(MatchClock {
+                    overtime: true,
+                    seconds_remaining: remaining
+                })
+            );
+            assert_eq!(state.scores[1].flag_pickups, steals);
+        }
     }
 
     #[test]

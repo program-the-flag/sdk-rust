@@ -161,7 +161,7 @@ impl App {
                 let fixture = &tournament["rounds"][stage][index];
                 details.push(format!(
                     "{} · Fixture {}",
-                    stage_name(event, stage),
+                    fixture_name(event, stage, index),
                     index + 1
                 ));
                 let live = live_fixture(event, stage, index);
@@ -257,8 +257,12 @@ impl App {
                     && tournament["event"]["registrationOpen"] == true
                 {
                     items.push(
-                        Item::new("Register your team", Action::Register(id.into()))
-                            .fields([field("Team name", self.settings.current().team.clone())]),
+                        Item::new("Register your team", Action::Register(id.into())).fields([
+                            field(
+                                "Team name (required)",
+                                self.settings.current().team.as_deref().unwrap_or_default(),
+                            ),
+                        ]),
                     );
                 }
                 items.push(Item::new(
@@ -412,7 +416,28 @@ fn outcome(event: &Value, fixture: &Value, live: Option<&Value>) -> Vec<String> 
         }) {
             lines[0].push_str(" · on score");
         }
-        if fixture["group"].is_null() && entries(&fixture["teams"]).count() == 2 {
+        if let Some(decision) = fixture["decision"].as_str() {
+            if decision == "sudden_death" {
+                lines.push("Sudden death victory".into());
+            } else if matches!(decision, "pickups" | "random") {
+                let reason = if decision == "random" {
+                    "Random draw"
+                } else {
+                    "Won on pickups"
+                };
+                let counts = entries(&fixture["scores"])
+                    .map(|s| {
+                        format!(
+                            "{} {}",
+                            team_name(event, value(s, "teamId")),
+                            s["flagPickups"]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                lines.push(format!("{reason} · Pickups · {counts}"));
+            }
+        } else if fixture["group"].is_null() && entries(&fixture["teams"]).count() == 2 {
             let other = entries(&fixture["teams"])
                 .filter_map(Value::as_str)
                 .find(|id| *id != winner);
@@ -456,6 +481,16 @@ fn outcome(event: &Value, fixture: &Value, live: Option<&Value>) -> Vec<String> 
     }
 }
 
+fn fixture_name(event: &Value, stage: usize, index: usize) -> String {
+    let places = &event["tournament"]["rounds"][stage][index]["positions"];
+    if let (Some(first), Some(last)) = (places[0].as_u64(), places[1].as_u64())
+        && first > 1
+    {
+        return format!("{} · Places {first}–{last}", stage_name(event, stage));
+    }
+    stage_name(event, stage).into()
+}
+
 fn fixture_item(id: &str, event: &Value, stage: usize, index: usize) -> Item {
     let fixture = &event["tournament"]["rounds"][stage][index];
     let live = live_fixture(event, stage, index);
@@ -471,9 +506,16 @@ fn fixture_item(id: &str, event: &Value, stage: usize, index: usize) -> Item {
         .collect();
     Item::new(
         format!(
-            "{} {} · {}",
-            stage_name(event, stage),
-            index + 1,
+            "{} · {}",
+            if fixture["positions"][0].as_u64().unwrap_or(0) > 1 {
+                format!(
+                    "{} · Fixture {}",
+                    fixture_name(event, stage, index),
+                    index + 1
+                )
+            } else {
+                format!("{} {}", stage_name(event, stage), index + 1)
+            },
             sides.join(" vs ")
         ),
         Action::Open(Page::Fixture(id.into(), stage, index)),
@@ -517,6 +559,20 @@ fn latest_result<'a>(event: &'a Value, team: &str) -> Option<(usize, usize, &'a 
 
 fn participant_details(event: &Value, state: &Value, team: &str, details: &mut Vec<String>) {
     let status = state["status"].as_str().unwrap_or("unavailable");
+    let places = &event["tournament"]["event"]["positions"][team];
+    if let (Some(first), Some(last)) = (places[0].as_u64(), places[1].as_u64()) {
+        let rank = if first == last {
+            format!("Place {first}")
+        } else {
+            format!("Places {first}–{last}")
+        };
+        details.push(format!("Participation  {status} · {rank}"));
+        if let Some((stage, index, fixture)) = latest_result(event, team) {
+            details.push(fixture_item("", event, stage, index).label);
+            details.extend(outcome(event, fixture, None));
+        }
+        return;
+    }
     let Some((stage, index, fixture)) = latest_result(event, team) else {
         details.push(format!("Participation  {status}"));
         return;
@@ -575,12 +631,21 @@ pub(super) fn organizer_items(id: &str, event: &Value, items: &mut Vec<Item>) {
             .map(|n| n as usize)
             .collect();
         if let Some(first) = indices.first().copied() {
+            let wave = if stage == 3 && tournament["event"]["format"] == "fullPlacement" {
+                match (indices.contains(&0), indices.len()) {
+                    (false, _) => "placement finals",
+                    (true, 1) => "grand final",
+                    _ => "finals",
+                }
+            } else {
+                "current wave"
+            };
             if indices
                 .iter()
                 .any(|i| live_fixture(event, stage, *i).is_none())
             {
                 push(
-                    "Prepare current wave".into(),
+                    format!("Prepare {wave}"),
                     EventCommand::Prepare(stage, first),
                     false,
                 );
@@ -589,7 +654,7 @@ pub(super) fn organizer_items(id: &str, event: &Value, items: &mut Vec<Item>) {
                 .any(|i| live_fixture(event, stage, *i).is_some_and(|l| l["phase"] == "lobby"))
             {
                 push(
-                    "Start current wave".into(),
+                    format!("Start {wave}"),
                     EventCommand::Start(stage, first),
                     false,
                 );

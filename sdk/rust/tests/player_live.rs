@@ -44,6 +44,11 @@ async fn private_match(api: &PlayerClient) -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|game| game["gameId"] == id)
     );
+    assert!(matches!(
+        other.join_match(id, host_grant["name"].as_str(), Some(&password)).await,
+        Err(program_the_flag_sdk::player::PlayerError::Api { status: 409, code, message })
+            if code == "team_name_taken" && message.contains("this match")
+    ));
     let claim = other.join_match(id, Some("Red"), Some(&password)).await?;
     assert_eq!(claim["name"], "Red");
     assert_ne!(claim["teamId"], host_grant["teamId"]);

@@ -62,6 +62,8 @@ Rust implement `runner::Strategy` and call `runner::run`.
 | --- | --- |
 | First lobby | `setup(state, context)` to choose a formation and team name |
 | Running | `inputs(state, context)` on eligible snapshots, including during score breaks |
+| Overtime | Continue sending inputs. Check the [period clock and pickup totals](GAME.md#overtime) on each snapshot. Drifting flags can cross borders. |
+| Match ends | A normal runner reports `complete` and exits successfully. A tournament runner follows the next fixture with the same key. |
 | Pause and resume | No inputs while paused. Decisions resume with the same match clock. |
 | Field resets during play | The round hook when the `round_reset` event arrives. No lobby setup. |
 | Host resets after play or a new fixture opens | The match hook before the new lobby's `setup`, even if the reset event arrives late |
@@ -75,6 +77,8 @@ Rust implement `runner::Strategy` and call `runner::run`.
 Time in seconds is the server tick divided by the fixture's tick rate. It starts at zero in the lobby, freezes on pause and advances through score breaks. A round reset keeps the match clock. Use the context on each call because the runner can skip ticks. The reset hook receives the event tick for a round. The snapshot for that tick can arrive first. Scoring without a field reset leaves the hook untouched.
 
 For [formation changes after a capture](GAME.md#can-i-change-team-positions-after-a-flag-is-captured), subscribe to score breaks on a lower-level client. The placement window closes before the round hook runs.
+
+Custom controllers can request `matchResult=1` on the WebSocket URL. A `match_result` message confirms completion. A recoverable `match_finished` response to a late input also confirms completion. A connection loss alone can happen during play, so keep reconnecting in that case.
 
 The runner keeps the strategy instance across reconnects. A reconnect to ongoing play keeps your memory. If the first snapshot on reconnection has a lower tick than the last match and the lobby was missed, the match hook receives that snapshot's time before play continues.
 
@@ -134,7 +138,7 @@ The local server scripts snapshots and acknowledgements. Use a real match or Pra
 
 The runner supplies the current resolved configuration to setup and input callbacks. Read it again on a new fixture. Terrain contains both sides of the actual field, and roster entries give unit radii. Use the bounds to decide how much clearance your own route needs.
 
-On hosted connections the SDKs request authored maps with `asymmetricMaps=1` and `diagonalJails=1`. Treat `config.map` as optional. Local Practice can omit the authored map on asymmetric fields. The resolved `terrain` and `teams` give the actual patches, flag positions and jails in either case.
+On hosted connections the SDKs request a period clock and pickup totals with `stateFrame=3` and authored maps with `asymmetricMaps=1` and `diagonalJails=1`. Treat `config.map` as optional. Local Practice can omit the authored map on asymmetric fields. The resolved `terrain` and `teams` give the actual patches, flag positions and jails in either case.
 
 Node:
 

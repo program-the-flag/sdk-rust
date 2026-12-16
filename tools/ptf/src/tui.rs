@@ -24,7 +24,8 @@ use zeroize::Zeroizing;
 enum Request {
     Select(Item),
     CancelForm,
-    Perform(Action, Vec<Zeroizing<String>>),
+    Perform(Item, Vec<Zeroizing<String>>),
+    Quit,
     Refresh,
 }
 
@@ -33,6 +34,7 @@ enum Update {
     LocalView(Box<View>),
     EventView(Box<View>),
     MatchDetails(String, Vec<String>),
+    MatchEnded(String, Box<View>, String),
     View(Box<View>, String),
     Activity(String),
     Notice(String),
@@ -180,6 +182,15 @@ pub async fn run_with_local(
                         ui.view.details = details;
                     }
                 }
+                Update::MatchEnded(id, view, summary) => {
+                    if ui.form.as_ref().is_some_and(|form| {
+                        matches!(&form.item.action, Action::EndMatch(current) if current == &id)
+                    }) {
+                        ui.form = None;
+                    }
+                    ui.update_event_view(*view);
+                    ui.notice = summary;
+                }
                 Update::PracticeReady(id) => {
                     if ui.view.page == Page::Practice && ui.form.is_none() && !ui.busy
                         && let Some(index) = ui.view.items.iter().position(|item| matches!(&item.action, Action::WatchPractice(arena) if arena["arenaId"] == id)) {
@@ -252,12 +263,12 @@ async fn worker(
                     Request::Select(item) => app.select(item, &mut cancel).await,
                     Request::CancelForm => {app.cancel_form(); Ok(String::new())}
                     Request::Refresh => Ok(String::new()),
-                    Request::Perform(Action::Quit, _) => {
+                    Request::Quit => {
                         let _ = app.perform(Action::Quit, &[], &mut cancel).await;
                         let _ = tx.send(Update::Exit(app.quit_summary().await)).await;
                         break;
                     }
-                    Request::Perform(action, inputs) => app.submit(action, &inputs, &mut cancel).await,
+                    Request::Perform(item, inputs) => app.submit(item, &inputs, &mut cancel).await,
                 };
                 let notice = result.unwrap_or_else(|error| {
                     app.account_expired(error.as_ref());
@@ -268,6 +279,7 @@ async fn worker(
             }
             _ = interval.tick() => {
                 if app.poll_local().unwrap_or(false) && tx.send(Update::LocalView(Box::new(app.view().await))).await.is_err() { break; }
+                let active_match = app.active_match_id().map(str::to_owned);
                 let notice = match app.tick().await {
                     Ok(notice) => notice,
                     Err(error) => {
@@ -280,7 +292,12 @@ async fn worker(
                 let process_changed = notice.is_some();
                 if let Some(notice) = notice {
                     app.journal.log(notice.clone());
-                    if tx.send(Update::Notice(notice)).await.is_err() { break; }
+                    let update = match active_match {
+                        Some(id) if app.active_match_id().is_none() =>
+                            Update::MatchEnded(id, Box::new(app.cached_view().await), notice),
+                        _ => Update::Notice(notice),
+                    };
+                    if tx.send(update).await.is_err() { break; }
                 }
                 if let Some(id) = app.take_ready_practice() && tx.send(Update::PracticeReady(id)).await.is_err() { break; }
                 let state = app.journal.status();
@@ -309,7 +326,13 @@ async fn worker(
                     if tx.send(Update::Activity(current)).await.is_err() { break; }
                 }
             }
-            _ = app.poll_host() => {}
+            result = app.poll_host() => {
+                if let Some((id, summary)) = result {
+                    app.finish_match(&id, &summary).await;
+                    let update = Update::MatchEnded(id, Box::new(app.cached_view().await), summary);
+                    if tx.send(update).await.is_err() { break; }
+                }
+            }
         }
     }
 }
@@ -377,7 +400,7 @@ impl Ui {
                 }
                 KeyCode::Enter if form.next() => {
                     let form = self.form.take().expect("shown form");
-                    self.send(Request::Perform(form.item.action, form.answers), tx, cancel);
+                    self.send(Request::Perform(form.item, form.answers), tx, cancel);
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     form.type_text(&c.to_string())
@@ -398,7 +421,7 @@ impl Ui {
             return;
         }
         if ctrl_c || key.code == KeyCode::Char('q') {
-            self.send(Request::Perform(Action::Quit, vec![]), tx, cancel);
+            self.send(Request::Quit, tx, cancel);
             return;
         }
         if let KeyCode::Char(key @ '1'..='7') = key.code {

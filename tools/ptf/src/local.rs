@@ -33,6 +33,9 @@ use zeroize::Zeroizing;
 
 #[derive(Args, Default)]
 pub struct Options {
+    /// Start the browser's default match against the CPU with your selected controller.
+    #[arg(long = "default", conflicts_with_all = ["attach", "config", "bot", "preset", "advanced"])]
+    pub default_match: bool,
     /// Browser lobby invitation supplied by the Local Practice page.
     #[arg(long)]
     pub attach: Option<String>,
@@ -158,11 +161,13 @@ impl LocalMatch {
             .transpose()?;
         let (tx, mut rx) = mpsc::channel::<Value>(24);
         let (state, lobby) = watch::channel(Lobby::default());
+        let default_match = options.default_match;
         let control = tokio::spawn(async move {
             let mut socket = listener.accept_browser().await?;
             socket
                 .send(Message::text(
-                    json!({"type":"setup","config":config}).to_string(),
+                    json!({"type":"setup","config":config,"defaultMatch":default_match})
+                        .to_string(),
                 ))
                 .await?;
             loop {
@@ -229,7 +234,7 @@ impl LocalMatch {
             .borrow()
             .player_team
             .clone()
-            .ok_or_else(|| err("Browser did not load the preset"))?;
+            .ok_or_else(|| err("The browser did not select a player team. Check that the site supports this launch mode."))?;
         self.launch(&team, path, cancel, journal).await
     }
 

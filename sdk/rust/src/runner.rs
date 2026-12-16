@@ -208,6 +208,19 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                 Ok(None) | Err(Error::Transport(_)) => break,
                 Err(error) => return Err(error.into()),
             };
+            // A late input can be rejected before the result frame is sent.
+            if invite.is_none()
+                && !client_is_practice
+                && (matches!(&event.message, ServerMessage::MatchResult(_))
+                    || matches!(&event.message, ServerMessage::Error(error)
+                        if error.recoverable && error.code == "match_finished"))
+            {
+                if tournament {
+                    break;
+                }
+                status("complete");
+                return Ok(());
+            }
             lifecycle.observe(&event, &mut context, strategy);
             let was_ready = lobby.is_ready();
             lobby
@@ -264,12 +277,6 @@ async fn play(strategy: &mut impl Strategy) -> Result<(), Box<dyn StdError>> {
                         next_input = (next_input + period).max(now + period * 3 / 4);
                     }
                     last_tick = Some(event.tick);
-                }
-                // The next connection will resolve the next fixture using the same key.
-                ServerMessage::Error(error)
-                    if tournament && error.recoverable && error.code == "match_finished" =>
-                {
-                    break;
                 }
                 // A running-state input may reach the server after a reset.
                 ServerMessage::Error(error)
@@ -343,6 +350,7 @@ mod tests {
         Event {
             tick,
             message: ServerMessage::StateSnapshot(StateSnapshot {
+                clock: None,
                 phase,
                 scores: vec![],
                 teams: vec![],

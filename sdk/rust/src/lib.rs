@@ -192,15 +192,17 @@ impl Client {
             .as_ref()
             .map_or("/", |path| path.as_str());
         let separator = if path.contains('?') { '&' } else { '?' };
-        let metrics_query = if self.join.role == SessionRole::Controller {
-            "&connectionMetrics=1"
-        } else {
-            ""
+        let metrics_query = match self.join.role {
+            SessionRole::Controller => "&connectionMetrics=1&matchResult=1",
+            SessionRole::Host => "&matchResult=1",
+            _ => "",
         };
         uri.path_and_query = Some(
-            format!("{path}{separator}asymmetricMaps=1&diagonalJails=1{metrics_query}")
-                .parse()
-                .map_err(Error::transport)?,
+            format!(
+                "{path}{separator}asymmetricMaps=1&diagonalJails=1&stateFrame=3{metrics_query}"
+            )
+            .parse()
+            .map_err(Error::transport)?,
         );
         *request.uri_mut() =
             tokio_tungstenite::tungstenite::http::Uri::from_parts(uri).map_err(Error::transport)?;
@@ -410,6 +412,11 @@ impl Session {
                         }
                         ServerMessage::Error(error) if !error.recoverable => {
                             return Err(Error::Rejected(error.clone()));
+                        }
+                        // Do not race a terminal result with a final metrics write.
+                        ServerMessage::MatchResult(_) => self.metrics = None,
+                        ServerMessage::Error(error) if error.code == "match_finished" => {
+                            self.metrics = None
                         }
                         ServerMessage::MatchConfig(_) => self.update_roster(None),
                         ServerMessage::StateSnapshot(snapshot) => {

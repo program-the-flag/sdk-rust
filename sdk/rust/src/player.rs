@@ -518,7 +518,7 @@ impl PlayerClient {
             .await
     }
     /// As organizer, create an event with a title, four entries in `event.stages`, optional
-    /// `event.manualAdvancement` and access settings. Returns the tournament, including id, config and rounds.
+    /// `event.manualAdvancement`, `event.format`, `event.standaloneGrandFinal`, `event.placementPreset` and access settings. Returns the tournament, including id, config and rounds.
     /// Stage settings accept only `seed`, `tickRateHz`, `updateRateHz`, `maxInputRateHz`,
     /// `jailLockSeconds` and `roster`. Use the stage's `map` for geometry.
     pub async fn create_tournament(&self, setup: &Value) -> Result<Value> {

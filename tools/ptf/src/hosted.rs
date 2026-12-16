@@ -2,21 +2,28 @@
 use crate::{
     Result,
     app::resolve_lobby,
-    bot::{Bot, Connection, Journal},
+    bot::{Bot, Connection, Journal, Process},
     enter, env_required, err,
 };
 use program_the_flag_sdk::{
     player::{PlayerClient, PlayerError},
-    protocol::{ControllerType, MatchConfig, ServerMessage},
+    protocol::{ControllerType, MAX_REGULATION_MINUTES, MatchConfig, ServerMessage},
 };
 use serde_json::{Value, json};
 use std::{env, time::Duration};
 use zeroize::Zeroizing;
 
+fn match_name_hint(error: PlayerError) -> PlayerError {
+    enter::name_hint(error, "Set PTF_TEAM_NAME to a different name and retry.")
+}
+
 #[derive(clap::Subcommand)]
 pub enum Match {
     /// Host a public match against the CPU.
     Host {
+        /// Regulation minutes (1–118, zero disables the clock).
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u16).range(0..=i64::from(MAX_REGULATION_MINUTES)))]
+        minutes: u16,
         /// Play against CPU - Advanced.
         #[arg(long)]
         advanced: bool,
@@ -96,7 +103,7 @@ async fn join(
     input: &str,
     replace: bool,
     guest: bool,
-    team_name: &str,
+    team_name: Option<&str>,
 ) -> Result<Connection> {
     let games = api.list_games().await?;
     let id = resolve_lobby(&games, &api.origin(), input)?;
@@ -136,10 +143,11 @@ async fn join(
         }
         api.join_match(
             &id,
-            Some(team_name),
+            team_name,
             env::var("PTF_MATCH_PASSWORD").ok().as_deref(),
         )
-        .await?
+        .await
+        .map_err(match_name_hint)?
     };
     println!("Watch your match: {}{}", api.origin(), watch);
     if guest {
@@ -155,6 +163,10 @@ pub(super) async fn run_bot(
     seconds: u64,
 ) -> Result<()> {
     let mut child = bot.start(&connection, journal)?;
+    wait_for_bot(&mut child, journal, seconds).await
+}
+
+async fn wait_for_bot(child: &mut Process, journal: &Journal, seconds: u64) -> Result<()> {
     let timer = async {
         if seconds == 0 {
             std::future::pending::<()>().await;
@@ -174,10 +186,37 @@ pub(super) async fn run_bot(
         }
         _ = timer => {
             println!("Final score: {}", journal.score().unwrap_or_default());
-            child.stop().await;
+            child.stop_and_wait().await?;
         }
     }
     Ok(())
+}
+
+pub(super) fn result_summary(
+    result: &program_the_flag_sdk::protocol::MatchResultPayload,
+) -> String {
+    use program_the_flag_sdk::protocol::MatchDecision;
+    let winner = result
+        .teams
+        .iter()
+        .find(|t| Some(&t.id) == result.winner.as_ref());
+    let label = match result.decision {
+        Some(MatchDecision::SuddenDeath) => "Sudden death",
+        Some(MatchDecision::Pickups) => "Won on flag pickups",
+        Some(MatchDecision::Random) => "Random draw",
+        Some(MatchDecision::Draw) => "Score tied",
+        _ => "Final score",
+    };
+    let scores = result
+        .teams
+        .iter()
+        .map(|t| format!("{} {} ({} pickups)", t.name, t.score, t.flag_pickups))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    format!(
+        "{} · {label} · {scores}",
+        winner.map_or_else(|| "Draw".into(), |w| format!("{} wins", w.name))
+    )
 }
 
 async fn host(
@@ -204,6 +243,7 @@ async fn host(
     }
     let manage = async {
         let mut started = false;
+        let mut overtime = false;
         while let Some(event) = host.next_event().await? {
             match event.message {
                 ServerMessage::MatchConfig(cfg)
@@ -216,15 +256,41 @@ async fn host(
                     host.start_match().await?;
                     started = true;
                 }
+                ServerMessage::StateSnapshot(state)
+                    if !overtime && state.clock.is_some_and(|c| c.overtime) =>
+                {
+                    overtime = true;
+                    println!("OVERTIME · Sudden death");
+                }
+                ServerMessage::MatchResult(result) => {
+                    println!("{}", result_summary(&result));
+                    return Ok(());
+                }
+                ServerMessage::Error(e) if e.recoverable && e.code == "match_finished" => {}
                 ServerMessage::Error(e) => return Err(err(format!("{}: {}", e.code, e.message))),
                 _ => {}
             }
         }
         Err(err("Host disconnected"))
     };
+    let mut child = bot.start(&connection, journal)?;
+    tokio::pin!(manage);
     tokio::select! {
-        result = manage => result,
-        result = run_bot(bot, journal, connection, seconds) => result,
+        result = &mut manage => {
+            child.stop().await;
+            result
+        },
+        result = wait_for_bot(&mut child, journal, seconds) => {
+            result?;
+            // The controller can finish first, especially after a late input.
+            // Only a confirmed completion should keep the host waiting for a result.
+            if journal.status().as_deref() == Some("complete") {
+                tokio::time::timeout(Duration::from_secs(10), manage).await
+                    .map_err(|_| err("Timed out waiting for the host's final score"))?
+            } else {
+                Ok(())
+            }
+        },
     }
 }
 
@@ -271,14 +337,14 @@ pub async fn run(
             result = run_bot(bot, journal, connection, seconds) => result,
         };
     }
-    let (mut api, _, team_name) = tokio::select! {
+    let (mut api, _, default_team) = tokio::select! {
         _ = &mut interrupt => return Ok(()),
         result = enter::account() => result?,
     };
     let team_name = env::var("PTF_TEAM_NAME")
         .ok()
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or(team_name);
+        .or(default_team);
     api.on_capacity_retry(|wait| {
         eprintln!("Server is at capacity. Retrying in {}s.", wait.as_secs())
     });
@@ -289,7 +355,7 @@ pub async fn run(
             replace,
             guest_link,
         }) => {
-            let connection = join(&api, &id, replace, guest_link, &team_name).await?;
+            let connection = join(&api, &id, replace, guest_link, team_name.as_deref()).await?;
             tokio::select! {
                 biased;
                 _ = &mut interrupt => Ok(()),
@@ -297,6 +363,7 @@ pub async fn run(
             }
         }
         Mode::Match(Match::Host {
+            minutes,
             guest_link,
             advanced,
         }) => {
@@ -313,17 +380,23 @@ pub async fn run(
             let arena = api
                 .create_match(&json!({
                     "config": cfg,
+                    "timeLimitMinutes": minutes,
                     "access": { "visibility": "public" },
                     "claimTeam": { "name": team_name },
                 }))
-                .await?;
+                .await
+                .map_err(match_name_hint)?;
             let id = field(&arena, "matchId")?;
             let result = tokio::select! {
                 biased;
                 _ = &mut interrupt => Ok(()),
                 result = host(&api, &arena, bot, journal, seconds, guest_link) => result,
             };
-            api.end_match(id).await?;
+            match api.end_match(id).await {
+                Ok(_) | Err(PlayerError::Api { status: 404, .. }) => {}
+                Err(PlayerError::Api { code, .. }) if code == "arena_draining" => {}
+                Err(error) => return Err(error.into()),
+            }
             result
         }
         Mode::Practice { preset, advanced } => {
@@ -348,7 +421,7 @@ pub async fn run(
                     url: api.websocket_url(field(&arena, "controllerWebsocketPath")?)?,
                     team_id: "player".into(),
                     role: "practice",
-                    team_name,
+                    team_name: team_name.unwrap_or_default(),
                     credential: Zeroizing::new(field(&arena, "controllerCredential")?.into()),
                 };
                 run_bot(bot, journal, connection, seconds).await

@@ -39,6 +39,8 @@ pub const LOCAL_MAX_UNITS_PER_TEAM: u32 = 200;
 pub const LOCAL_MAX_TOTAL_UNITS: usize = 400;
 /// Maximum number of flag bases per team.
 pub const MAX_FLAGS_PER_TEAM: u16 = 4;
+/// Longest whole-minute regulation that leaves room for overtime in a hosted arena.
+pub const MAX_REGULATION_MINUTES: u16 = 118;
 /// Maximum number of configured terrain patches.
 pub const MAX_TERRAIN_PATCHES: usize = 128;
 /// Maximum UTF-8 length in bytes of a protocol identifier.
@@ -207,6 +209,9 @@ pub struct MapDefinition {
     /// Rotate the opposing jail about the field center independently of the rest of the layout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diagonal_jails: bool,
+    /// Rotate opposing flags 180 degrees instead of reflecting them across the symmetry axis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_flags: bool,
     /// Defender exclusion radius around each flag, in field units.
     pub flag_zone_radius: f32,
     /// Jail and flag layout on the authored half of the map.
@@ -362,6 +367,18 @@ impl MapDefinition {
                 y: self.field.height - rect.y - rect.height,
                 ..rect
             },
+        }
+    }
+
+    /// Map a home flag to its opposing position.
+    pub fn away_flag(&self, point: Vec2) -> Vec2 {
+        if self.rotate_flags {
+            Vec2 {
+                x: self.field.width - point.x,
+                y: self.field.height - point.y,
+            }
+        } else {
+            self.reflect_point(point)
         }
     }
 
@@ -703,7 +720,7 @@ pub enum ServerMessage {
     GameEvent(GameEvent),
     /// An optional score countdown begins, changes or clears.
     ScoreBreak(ScoreBreakPayload),
-    /// Terminal result for a spectator that negotiated matchResult=1.
+    /// Terminal result for a spectator, host or controller that negotiated matchResult=1.
     MatchResult(MatchResultPayload),
     /// Identifies the accepted command and, for inputs, the earliest eligible simulation tick.
     Ack(AckPayload),
@@ -713,10 +730,29 @@ pub enum ServerMessage {
     Pong(PongPayload),
 }
 
+/// How a match was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchDecision {
+    /// A single team led when regulation or manual play ended.
+    Score,
+    /// The first clear lead in overtime.
+    SuddenDeath,
+    /// The score leaders were separated by successful flag pickups.
+    Pickups,
+    /// A tournament winner was drawn uniformly from the remaining tied teams.
+    Random,
+    /// Multiple teams shared the lead after all applicable tiebreakers.
+    Draw,
+}
+
 /// Final outcome of a completed match, including bracket tiebreak decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MatchResultPayload {
+    /// Absent on archived results from before overtime decisions were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<MatchDecision>,
     /// Winning team ID, or null for a draw.
     pub winner: Option<TeamId>,
     /// Final team identities and scores in field order.
@@ -729,6 +765,9 @@ pub struct MatchResultPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FinalTeamScore {
+    /// Successful steals across the entire match, including returned flags.
+    #[serde(default)]
+    pub flag_pickups: u32,
     /// Team identifier from the match configuration.
     pub id: TeamId,
     /// Display name at the end of the match.
@@ -914,13 +953,26 @@ pub struct TournamentFixtureLink {
     pub bracket_path: String,
 }
 
+/// Authoritative time left in the current period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatchClock {
+    /// True during sudden death.
+    pub overtime: bool,
+    /// Whole seconds remaining, rounded up.
+    pub seconds_remaining: u32,
+}
+
 /// Complete decoded game state at one server tick. Use team IDs to select your own units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StateSnapshot {
     /// Current simulation phase (lobby, running or paused).
     pub phase: MatchPhase,
-    /// Cumulative capture totals by team.
+    /// Current period and countdown. Absent for practice and untimed play.
+    #[serde(default)]
+    pub clock: Option<MatchClock>,
+    /// Cumulative points and flag pickups by team.
     pub scores: Vec<TeamScore>,
     /// Teams participating in this match or fixture.
     pub teams: Vec<TeamState>,
@@ -956,6 +1008,9 @@ pub struct ScoreCountdown {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamScore {
+    /// All successful pickups in regulation and overtime, including repeat steals.
+    #[serde(default)]
+    pub flag_pickups: u32,
     /// Team identifier used in the arena or tournament.
     pub team_id: TeamId,
     /// Number of points scored by the team.
